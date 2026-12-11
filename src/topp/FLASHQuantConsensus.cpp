@@ -760,7 +760,10 @@ protected:
     }
     // -in_id: the gate of the identifications' mass errors, three times the median error of those of the features where detected (true
     // identifications of the mass, nearly all: PXD042169 ProteomeMix median 0.34 ppm, 95% within 1.5 ppm; at FLASHDeconv's tolerance
-    // of 10 ppm, chance matches of a mass were ~2.6% of the identified transfers); FLASHDeconv's tolerance without any
+    // of 10 ppm, chance matches of a mass were ~2.6% of the identified transfers); FLASHDeconv's tolerance without any.
+    // At least the gate of the detected features: where FLASHTnT took its masses from the same FLASHDeconv build, a detection's
+    // identified mass is the feature's own mass (error 0, median 0 in 11 of 13 data sets), while a transfer's identified mass differs
+    // from the consensus mass by the spread between runs (the identified decoy masses pass the same gate, so their FDR still holds)
     if (!in_id.empty() && mbr_fdr >= 0)
     {
       std::vector<double> detected_errors;
@@ -771,7 +774,7 @@ protected:
           if (id_error[k][r][0] >= 0) detected_errors.push_back(id_error[k][r][0]);
         }
       }
-      const double id_gate = detected_errors.empty() ? fd_tol * 1e6 : 3 * median_(detected_errors);
+      const double id_gate = detected_errors.empty() ? fd_tol * 1e6 : std::max(3 * median_(detected_errors), mass_gate);
       for (Size k = 0; k < kept.size(); ++k)
       {
         for (Size r = 0; r < run_count; ++r)
