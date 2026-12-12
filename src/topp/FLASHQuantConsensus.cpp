@@ -66,8 +66,9 @@ using namespace std;
   ones (status mbr_id); they add few values. A transfer with a raw abundance whose run identifies its mass in its window (within three
   times the median mass error of the identifications of the detected features; FLASHDeconv's tolerance if none is identified) is
   identified. The identified transfers have an FDR of their own: the decoy masses the runs identify the same way (of all the transfers)
-  over the identified transfers. Within -mbr_fdr, they are kept with the status mbr_id, whatever FLASHDeconv's evidence, and leave the
-  targets of the other transfers; else they are judged like the others. The other transfers are judged by FLASHDeconv's evidence
+  over the identified transfers. They are kept up to the largest |mass error| at which the decoy masses identified the same way stay
+  within -mbr_fdr, with the status mbr_id, whatever FLASHDeconv's evidence, and leave the targets of the other transfers; the
+  identified transfers above that error (all of them if no error passes) are judged like the others. The other transfers are judged by FLASHDeconv's evidence
   against all the decoys, as without identifications but without the identified transfers among their targets: their q-values are
   never lower than without identifications (at a strict -mbr_fdr, a few fewer pass), so the identifications never let another
   transfer through. What they give (PXD042169, -mbr_fdr 0.01): MS2 is acquired and identified on strong signals, which FLASHDeconv's
@@ -128,8 +129,8 @@ protected:
     registerOutputFile_("out", "<file>", "", "Consensus feature tsv: per feature its mass, aligned apex and charges, and per run (named by the base name of its "
                         "-in file; a name two inputs share gets the run's position appended, _1, _2, ...) its abundance, "
                         "status (detected; mbr: a match between runs; mbr_id: one the run identifies, -in_id; or nan) and, for a match between "
-                        "runs, its score (FLASHDeconv's Qscore2D of the mass, see above) and q-value (for mbr_id, that of the identified "
-                        "transfers).", true);
+                        "runs, its score (FLASHDeconv's Qscore2D of the mass, see above) and q-value (for mbr_id, the FDR of the identified transfers "
+                        "up to the mass-error cutoff).", true);
     setValidFormats_("out", ListUtils::create<std::string>("tsv"));
     registerDoubleOption_("min_run_fraction", "<fraction>", 0.25, "Consensus features detected in at least this fraction of the runs are quantified in every run "
                           "(where not detected, by match between runs at -mbr_fdr). Lower values quantify more features, but their many weak transfers "
@@ -151,8 +152,8 @@ protected:
                            "than 2-fold: mbr_id 0.1%, mbr 2.6%, detected 1.3%). A transfer whose run identifies its mass (a PrSM in its window: target protein, not a decoy precursor, proteoform q-value <= -id_fdr; its "
                            "precursor mass equal to the transfer's, or one isotope off, within three times the median error of the identifications "
                            "of the features where detected; FLASHDeconv's tolerance if none is identified) and with a raw abundance is kept "
-                           "with the status mbr_id, whatever FLASHDeconv's evidence, if the identified transfers pass -mbr_fdr as a class: the "
-                           "decoy masses identified the same way over the identified transfers; else they are judged like the others. The "
+                           "with the status mbr_id, whatever FLASHDeconv's evidence, up to the largest |mass error| at which the decoy masses "
+                           "identified the same way stay within -mbr_fdr of the identified transfers; those above it are judged like the others. The "
                            "other transfers are judged by FLASHDeconv's evidence without the kept identified ones among their targets: their "
                            "q-values are never lower than without identifications. Needs a FLASHTnT search of every run, with q-values (a "
                            "database with decoys). Without it, nothing changes.", false);
@@ -793,9 +794,10 @@ protected:
       const bool passes = e.scans >= 3 ? error <= wide_gate : e.scans == 2 ? error <= mass_gate : (mass >= 8000 && e.qscore2d >= 0.5 && error <= mass_gate);
       return passes ? e.qscore2d : 0.0;
     };
-    // -in_id: the identified transfers (with a raw abundance) are a class with an FDR of its own: the decoy masses the runs identify (of
-    // all the transfers, with or without a raw abundance: the stricter count) over the identified transfers. Within -mbr_fdr, they are
-    // kept (mbr_id) and leave the targets of the other transfers; else they stay among them. The other transfers are scored against
+    // -in_id: the identified transfers (with a raw abundance) have an FDR of their own: the decoy masses the runs identify (of all the
+    // transfers, with or without a raw abundance: the stricter count) over the identified transfers, both up to an |mass error| cutoff.
+    // Those within the largest cutoff whose FDR stays within -mbr_fdr are kept (mbr_id) and leave the targets of the other transfers;
+    // the rest stay among them. The other transfers are scored against
     // all the decoys by FLASHDeconv's evidence, as without identifications (one null per transfer, so a few more nulls than targets: the
     // identifications never let another transfer through). Pooled with the others, the identified transfers (2-3% of the transfers of
     // PXD042169, nearly no nulls) would loosen the threshold of the others.
@@ -815,12 +817,44 @@ protected:
       }
     }
     const double id_q = id_targets > 0 ? std::min(1.0, (double)id_nulls / (double)id_targets) : 1.0;
-    const bool id_class = id_targets > 0 && id_q <= mbr_fdr;
+    // the |mass error| cutoff of the identified transfers: the largest error e (ties together) at which the decoy masses identified the
+    // same way with an error <= e over the identified transfers with an error <= e stay within -mbr_fdr; none kept if no e passes
+    double id_cut = -1;
+    Size cut_targets = 0, cut_nulls = 0;
+    {
+      std::vector<double> target_errors, null_errors;
+      for (Size k = 0; k < kept.size() && mbr_fdr >= 0; ++k)
+      {
+        for (Size r = 0; r < run_count; ++r)
+        {
+          if (kept[k].runs.count(r) > 0) continue;
+          if (is_identified(k, r)) target_errors.push_back(id_error[k][r][0]);
+          if (identified[k][r][1]) null_errors.push_back(id_error[k][r][1]);
+        }
+      }
+      std::sort(target_errors.begin(), target_errors.end());
+      std::sort(null_errors.begin(), null_errors.end());
+      for (Size i = 0; i < target_errors.size(); ++i)
+      {
+        if (i + 1 < target_errors.size() && target_errors[i + 1] == target_errors[i]) continue; // ties together
+        const Size targets = i + 1;
+        const Size nulls = std::upper_bound(null_errors.begin(), null_errors.end(), target_errors[i]) - null_errors.begin();
+        if ((double)nulls / (double)targets <= mbr_fdr)
+        {
+          id_cut = target_errors[i];
+          cut_targets = targets;
+          cut_nulls = nulls;
+        }
+      }
+    }
+    const bool id_class = id_cut >= 0;
+    const double id_cut_q = id_class ? (double)cut_nulls / (double)cut_targets : 1.0; // the q-value of a kept identified transfer
+    const auto kept_id = [&](Size k, Size r) { return id_class && is_identified(k, r) && id_error[k][r][0] <= id_cut; };
     for (Size k = 0; k < kept.size() && mbr_fdr >= 0; ++k)
     {
       for (Size r = 0; r < run_count; ++r)
       {
-        if (kept[k].runs.count(r) > 0 || (id_class && is_identified(k, r))) continue;
+        if (kept[k].runs.count(r) > 0 || kept_id(k, r)) continue;
         target_scores.push_back(score[k][r]);
       }
     }
@@ -828,7 +862,10 @@ protected:
     {
       OPENMS_LOG_INFO << "Match between runs: identified transfers " << id_targets << ", identified decoy masses " << id_nulls
                       << (id_targets == 0 ? std::string("")
-                          : std::string(": FDR ") + StringUtils::toStr(id_q) + (id_class ? " (kept: mbr_id)" : " (above -mbr_fdr: judged by FLASHDeconv's evidence like the others)"))
+                          : std::string(": FDR ") + StringUtils::toStr(id_q) + "; |mass error| cutoff " + (id_class ? StringUtils::toStr(id_cut) + " ppm: "
+                            + StringUtils::toStr(cut_targets) + " identified transfers (kept: mbr_id), " + StringUtils::toStr(cut_nulls) + " decoy masses, FDR "
+                            + StringUtils::toStr((double)cut_nulls / (double)cut_targets) + "; the others judged by FLASHDeconv's evidence"
+                            : std::string("none within -mbr_fdr (all judged by FLASHDeconv's evidence like the others)")))
                       << endl;
     }
     // q-values: the FDR of a threshold T is (null scores >= T) / (target scores >= T) (one null per transfer); the q-value of a
@@ -974,8 +1011,8 @@ protected:
           continue;
         }
         mbr_total++;
-        const bool id = id_class && is_identified(k, r);
-        const double q = (mbr_fdr >= 0 && v > 0) ? (id ? id_q : q_of(score[k][r])) : 1.0;
+        const bool id = kept_id(k, r);
+        const double q = (mbr_fdr >= 0 && v > 0) ? (id ? id_cut_q : q_of(score[k][r])) : 1.0;
         const bool ok = mbr_fdr >= 0 && v > 0 && q <= mbr_fdr && (id || score[k][r] >= mbr_min_score);
         mbr_kept += ok;
         mbr_id_kept += ok && id;
