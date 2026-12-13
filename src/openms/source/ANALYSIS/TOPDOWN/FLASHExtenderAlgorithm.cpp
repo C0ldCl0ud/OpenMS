@@ -786,18 +786,16 @@ namespace OpenMS
 
 
   int FLASHExtenderAlgorithm::getBestMassShift_(const std::vector<int>& spec_vec,
-                                                const std::unordered_set<int>& pro_vec)
+                                                const std::vector<int>& pros)
   {
     int ret = 0;
     int match_cntr = 0;
-    if (spec_vec.empty() || pro_vec.empty()) return ret;
+    if (spec_vec.empty() || pros.empty()) return ret;
 
     // counts per integer shift in a reused array instead of a hash map; the visiting order (and so the winner among equal counts) is
     // unchanged
     const auto [smin, smax] = std::minmax_element(spec_vec.begin(), spec_vec.end());
-    // the set in its own iteration order, contiguous for the double loop below
-    static thread_local std::vector<int> pros;
-    pros.assign(pro_vec.begin(), pro_vec.end());
+    // the masses in the iteration order of their set (see run), contiguous for the double loop below
     int pmin = pros.front(), pmax = pmin;
     for (int p : pros)
     {
@@ -1411,8 +1409,8 @@ namespace OpenMS
   }
 
   void FLASHExtenderAlgorithm::run(std::vector<ProteinHit>& hits,
-                                   const DeconvolvedSpectrum& dspec, const std::vector<int>& spec_vec, const std::vector<std::unordered_set<int>>& vec_pro,
-                                   const std::vector<std::unordered_set<int>>& rev_vec_pro, const std::vector<FLASHHelperClasses::Tag>& tags, double ppm, bool multiple_hits_per_spec)
+                                   const DeconvolvedSpectrum& dspec, const std::vector<int>& spec_vec, const std::vector<std::vector<int>>& vec_pro,
+                                   const std::vector<std::vector<int>>& rev_vec_pro, const std::vector<FLASHHelperClasses::Tag>& tags, double ppm, bool multiple_hits_per_spec)
   {
     if (hits.empty()) return;
     //mod->getTermSpecificity() == ResidueModification::PROTEIN_N_TERM

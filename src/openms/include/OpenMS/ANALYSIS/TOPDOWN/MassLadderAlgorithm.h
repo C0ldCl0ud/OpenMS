@@ -250,12 +250,15 @@ public:
   }
 
 private:
-  /// a residue sum from a terminus and its protein, in the mass-sorted terminal ladder index
+  /// a residue sum from a terminus and its protein, in the mass-sorted terminal ladder index; packed to 12 bytes (an entry per residue of
+  /// the database and terminus)
+#pragma pack(push, 4)
   struct LadderEntry
   {
     double mass;
     std::uint32_t protein;
   };
+#pragma pack(pop)
 
   /// per ion type: whether it is a prefix ion, and the shift that makes its fragment mass a residue sum (mass + shift)
   std::vector<std::pair<bool, double>> ion_residue_shifts_;

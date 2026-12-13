@@ -301,10 +301,11 @@ private:
   /// protein indices (into @p db's proteins; the fasta indices of a FASTA search) of the proteins (targets and decoys) whose run-level
   /// q-value passes protein_fdr_, from each protein's best tag-based score over its entries in protein_hits_, and of their partners
   std::set<Size> getProteinsPassingFDR_(const ProteoformDatabase& db) const;
-  /// @p fixed: per sequence, (position, mass) of its fixed modifications in the sequence (nullptr: none)
+  /// @p fixed: per sequence, (position, mass) of its fixed modifications in the sequence (nullptr: none). Per sequence, its rounded
+  /// prefix (@p vec_pro) and suffix (@p rev_vec_pro) residue sums, distinct, in the iteration order of an unordered_set of them
   static void vectorizeProteinSequence_(const std::vector<std::string>& cleaned_protein_seqs,
-                            std::vector<std::unordered_set<int>>& vec_pro,
-                            std::vector<std::unordered_set<int>>& rev_vec_pro,
+                            std::vector<std::vector<int>>& vec_pro,
+                            std::vector<std::vector<int>>& rev_vec_pro,
                             const std::vector<std::vector<std::pair<int, double>>>* fixed = nullptr);
 };
 } // namespace OpenMS
