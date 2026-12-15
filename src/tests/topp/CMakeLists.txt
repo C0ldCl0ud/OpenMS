@@ -55,6 +55,13 @@ set(INDEX_WHITELIST "offset" "indexListOffset")
 set(DIFF ${TOPP_BIN_PATH}/FuzzyDiff -test -ini ${DATA_DIR_TOPP}/FuzzyDiff.ini)
 
 #------------------------------------------------------------------------------
+# Partial consensus regression checks (uses the built target path for multi-config generators)
+add_test(NAME TOPP_ConsensusFeatureGroupDetector_partial
+  COMMAND ${CMAKE_COMMAND}
+    "-DTOOL=$<TARGET_FILE:ConsensusFeatureGroupDetector>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/ConsensusFeatureGroupDetector_partial.cmake")
+
+#------------------------------------------------------------------------------
 # WRITE_INI test for each TOPP tool, checking -write_ini functionality
 #------------------------------------------------------------------------------
 
