@@ -10,6 +10,7 @@ BaselineFilter
 ClusterMassTraces
 ClusterMassTracesByPrecursor
 CometAdapter
+ConsensusFeatureGroupDetector
 ConsensusID
 ConsensusMapNormalizer
 CVInspector
