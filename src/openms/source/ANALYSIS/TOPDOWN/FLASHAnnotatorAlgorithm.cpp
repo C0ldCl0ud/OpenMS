@@ -570,6 +570,234 @@ double FLASHAnnotatorAlgorithm::getProteoformMass(const std::string& sequence, c
   return mass;
 }
 
+namespace
+{
+  // average residue masses (Residue::Internal), indexed by the residue letter
+  const std::vector<double>& averageResidueMasses()
+  {
+    static const std::vector<double> masses = [] {
+      std::vector<double> m(256, 0.0);
+      const ResidueDB* db = ResidueDB::getInstance();
+      for (int c = 'A'; c <= 'Z'; c++)
+      {
+        const Residue* r = db->getResidue((unsigned char)c);
+        if (r == nullptr) continue;
+        double w = r->getAverageWeight(Residue::Internal);
+        if (w <= 0) continue;
+        m[c] = w;
+        m[c - 'A' + 'a'] = w;
+      }
+      return m;
+    }();
+    return masses;
+  }
+  constexpr int oligomer_max_charge = 60;
+  constexpr int oligomer_max_copies_mixed = 4;
+  constexpr double oligomer_proton = 1.00728;
+
+  /// every composition of the proteins up to @p max_mass: n copies of one protein (n * lightest mass <= max_mass) and, with several proteins,
+  /// 0-4 copies of each (at least two present), each with every combination of the proteins' mass variants; @p add(copies, variant, mass)
+  template<typename Add>
+  void forEachComposition(const std::vector<FLASHAnnotatorAlgorithm::OligomerProtein>& proteins, double max_mass, Add&& add)
+  {
+    // the mass variants of the proteins present, one per protein, each combination
+    auto enumerate = [&](const std::vector<int>& copies) {
+      std::vector<int> present;
+      for (int i = 0; i < (int)proteins.size(); i++)
+      {
+        if (copies[i] > 0) present.push_back(i);
+      }
+      std::vector<int> variant(proteins.size(), -1), index(present.size(), 0);
+      while (true)
+      {
+        double mass = 0;
+        for (Size k = 0; k < present.size(); k++)
+        {
+          variant[present[k]] = index[k];
+          mass += copies[present[k]] * proteins[present[k]].masses[index[k]].second;
+        }
+        add(copies, variant, mass);
+        Size k = 0;
+        for (; k < present.size(); k++)
+        {
+          if (++index[k] < (int)proteins[present[k]].masses.size()) break;
+          index[k] = 0;
+        }
+        if (k == present.size()) break;
+      }
+    };
+    // n copies of one protein
+    for (Size i = 0; i < proteins.size(); i++)
+    {
+      double lightest = proteins[i].masses[0].second;
+      for (const auto& m : proteins[i].masses) lightest = std::min(lightest, m.second);
+      for (int n = 1; n * lightest <= max_mass; n++)
+      {
+        std::vector<int> copies(proteins.size(), 0);
+        copies[i] = n;
+        enumerate(copies);
+      }
+    }
+    // 0-4 copies of each protein, at least two proteins present
+    if (proteins.size() > 1)
+    {
+      std::vector<int> c(proteins.size(), 0);
+      while (true)
+      {
+        Size k = 0;
+        for (; k < c.size(); k++)
+        {
+          if (++c[k] <= oligomer_max_copies_mixed) break;
+          c[k] = 0;
+        }
+        if (k == c.size()) break;
+        int present = 0;
+        for (int x : c) present += x > 0 ? 1 : 0;
+        if (present >= 2) enumerate(c);
+      }
+    }
+  }
+}
+
+double FLASHAnnotatorAlgorithm::getAverageMass(const std::string& sequence)
+{
+  static const double water = Residue::getInternalToFull().getAverageWeight();
+  const auto& aa = averageResidueMasses();
+  double mass = water;
+  for (const char c : sequence)
+  {
+    const double m = aa[(unsigned char)c];
+    if (m <= 0) return -1;
+    mass += m;
+  }
+  return mass;
+}
+
+double FLASHAnnotatorAlgorithm::averageMinusMonoMass(const std::string& sequence)
+{
+  const double average = getAverageMass(sequence), mono = getProteoformMass(sequence, {});
+  if (average < 0 || mono < 0) return std::numeric_limits<double>::quiet_NaN();
+  return average - mono;
+}
+
+std::vector<FLASHAnnotatorAlgorithm::OligomerCandidate> FLASHAnnotatorAlgorithm::oligomerCandidates(const std::vector<OligomerProtein>& proteins,
+                                                                                                    double isolation_mz, bool inside_only,
+                                                                                                    double lower, double upper, int charge)
+{
+  std::vector<OligomerCandidate> out;
+  const double unit = isolation_mz - oligomer_proton;
+  if (unit <= 0 || proteins.empty()) return out;
+  for (const auto& p : proteins)
+  {
+    if (p.masses.empty()) return out;
+  }
+  // a charge given by the user is the highest charge tested (1 to it), else 60
+  const int top_charge = charge > 0 ? std::min(charge, oligomer_max_charge) : oligomer_max_charge;
+  const double max_mass = top_charge * unit + unit / 2;
+  // inside_only: stoichiometry (copies) -> its candidate with the smallest |difference| over all charges and mass variants inside the window
+  std::map<std::vector<int>, OligomerCandidate> inside;
+  auto add = [&](const std::vector<int>& copies, const std::vector<int>& variant, double mass) {
+    if (mass <= 0 || mass > max_mass + unit) return;
+    int g = 0;
+    for (int c : copies) g = std::gcd(g, c);
+    auto make = [&](int z) {
+      OligomerCandidate c;
+      c.copies = copies; c.variant = variant; c.charge = z; c.ion_mass = z * unit; c.composition_mass = mass; c.difference = c.ion_mass - mass;
+      return c;
+    };
+    if (inside_only)
+    {
+      // the composition's m/z mass / z + proton within [m/z - lower, m/z + upper]
+      const int z_low = std::max(1, (int)std::floor(mass / (unit + upper))), z_high = std::min(top_charge, (int)std::ceil(mass / std::max(1e-9, unit - lower)));
+      for (int z = z_low; z <= z_high; z++)
+      {
+        if (std::gcd(g, z) != 1) continue;
+        const double composition_mz = mass / z;
+        if (composition_mz < unit - lower - 1e-9 || composition_mz > unit + upper + 1e-9) continue;
+        const auto c = make(z);
+        const auto it = inside.find(copies);
+        if (it == inside.end() || std::fabs(c.difference) < std::fabs(it->second.difference)) inside[copies] = c;
+      }
+      return;
+    }
+    const int z0 = std::min(top_charge, (int)std::lround(mass / unit));
+    bool found = false;
+    OligomerCandidate best;
+    for (int z = z0 - 1; z <= z0 + 1; z++)
+    {
+      if (z < 1 || z > top_charge || std::gcd(g, z) != 1) continue;
+      const auto c = make(z);
+      if (! found || std::fabs(c.difference) < std::fabs(best.difference)) { best = c; found = true; }
+    }
+    if (found) out.push_back(best);
+  };
+  forEachComposition(proteins, max_mass, add);
+  if (inside_only)
+  {
+    for (auto& kv : inside) out.push_back(std::move(kv.second));
+  }
+  std::sort(out.begin(), out.end(), [](const OligomerCandidate& a, const OligomerCandidate& b) { return std::fabs(a.difference) < std::fabs(b.difference); });
+  return out;
+}
+
+double FLASHAnnotatorAlgorithm::oligomerChance(const std::vector<OligomerProtein>& proteins, double isolation_mz, double lower, double upper, int charge)
+{
+  int one = 0;
+  for (int side = -1; side <= 1; side += 2)
+  {
+    for (int i = 0; i < 100; i++)
+    {
+      const double offset = side * (5.0 + 45.0 * (i + 0.5) / 100.0);
+      if (oligomerCandidates(proteins, isolation_mz + offset, true, lower, upper, charge).size() == 1) one++;
+    }
+  }
+  return one / 200.0;
+}
+
+std::vector<FLASHAnnotatorAlgorithm::OligomerCandidate> FLASHAnnotatorAlgorithm::oligomerCandidatesByMass(const std::vector<OligomerProtein>& proteins,
+                                                                                                          double ion_mass, double tolerance,
+                                                                                                          double isolation_mz)
+{
+  std::vector<OligomerCandidate> out;
+  if (ion_mass <= 0 || proteins.empty()) return out;
+  for (const auto& p : proteins)
+  {
+    if (p.masses.empty()) return out;
+  }
+  // stoichiometry (copies) -> its mass variants closest to the ion mass, within the tolerance
+  std::map<std::vector<int>, OligomerCandidate> inside;
+  auto add = [&](const std::vector<int>& copies, const std::vector<int>& variant, double mass) {
+    if (mass <= 0 || std::fabs(ion_mass - mass) > tolerance) return;
+    OligomerCandidate c;
+    c.copies = copies; c.variant = variant; c.ion_mass = ion_mass; c.composition_mass = mass; c.difference = ion_mass - mass;
+    // the charge at which the composition's m/z is closest to the isolation m/z (0 without one): written only, never used to filter
+    c.charge = isolation_mz > oligomer_proton ? std::max(1, (int)std::lround(mass / (isolation_mz - oligomer_proton))) : 0;
+    const auto it = inside.find(copies);
+    if (it == inside.end() || std::fabs(c.difference) < std::fabs(it->second.difference)) inside[copies] = c;
+  };
+  forEachComposition(proteins, ion_mass + tolerance, add);
+  for (auto& kv : inside) out.push_back(std::move(kv.second));
+  std::sort(out.begin(), out.end(), [](const OligomerCandidate& a, const OligomerCandidate& b) { return std::fabs(a.difference) < std::fabs(b.difference); });
+  return out;
+}
+
+double FLASHAnnotatorAlgorithm::oligomerChanceByMass(const std::vector<OligomerProtein>& proteins, double ion_mass, double tolerance)
+{
+  // decoy ion masses: shifted to either side by at least twice the tolerance (the true composition is then outside) and at least 0.1% of
+  // the mass, over a further 1% of the mass, 100 per side evenly spaced (the m/z rule's 5-50 m/z is about 0.1-1.2% of the mass)
+  const double first = std::max(2.0 * tolerance, 0.001 * ion_mass), span = 0.01 * ion_mass;
+  int one = 0;
+  for (int side = -1; side <= 1; side += 2)
+  {
+    for (int i = 0; i < 100; i++)
+    {
+      const double offset = side * (first + span * (i + 0.5) / 100.0);
+      if (oligomerCandidatesByMass(proteins, ion_mass + offset, tolerance).size() == 1) one++;
+    }
+  }
+  return one / 200.0;
+}
+
 void FLASHAnnotatorAlgorithm::ensureIsotopeTable_(double mass)
 {
   mass = std::min(mass, max_mass_);

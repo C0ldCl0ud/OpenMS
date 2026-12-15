@@ -389,7 +389,10 @@ void FLASHTnTAlgorithm::setDefaultParams_()
                      "(always searched, also without a penalty), gives TopPIC's default N-terminal forms (NONE, NME, NME_ACETYLATION, "
                      "M_ACETYLATION). 'Gln->pyro-Glu (Protein N-term Q)', the pyroglutamate of a protein N-terminal Gln (antibody heavy chains, "
                      "secreted proteins; in a PEFF database also at the start of a mature form), with the variable modification penalty. "
-                     "'Acetyl (N-term)' is the acetylation of any proteoform N-terminus, with the variable modification penalty.");
+                     "'Acetyl (N-term)' is the acetylation of any proteoform N-terminus, with the variable modification penalty. For "
+                     "disulfide bonds without known positions, use the line 'Disulfide,-2.01565,CC,any' in ex:var_mod_file (one modification "
+                     "on two Cys) rather than 'Dehydro (C)' here: 'Dehydro (C)' is placed on single Cys, so a lone -1.008 Da can absorb a "
+                     "1 Da mass error. Known bonds: a PEFF database (\\DisulfideBond).");
 
   defaults_.setValue("max_var_mod_count", 3, "Maximum number of variable modifications per proteoform.");
   defaults_.setValue("max_blind_mod_count", 1,
@@ -480,7 +483,7 @@ void FLASHTnTAlgorithm::setDefaultParams_()
                      "proteins of each source (sequence tags; sliding ladders, i.e. masses read as residue sums from any start or to any end of a "
                      "protein, instead of terminal ladders; precursor ladders only with precursor_ladders true) are characterized when their candidate score "
                      "(-log10 of the chance probability of their matches) exceeds that of the best decoy candidate of the same source in the same "
-                     "spectrum by 2.3 + log10 of the spectra searched + log10 of the sources searched (native_source_correction; at most max_protein_hits per source), and every such candidate's PrSM is reported, also without a "
+                     "spectrum by 2.3 + log10 of the spectra searched + log10 of the sources searched (native_source_correction; at most max_protein_hits per source; a source that found no decoy candidate in the spectrum gives none, the score alone being no evidence), and every such candidate's PrSM is reported, also without a "
                      "determined mass, one per protein (the better one); without native, each spectrum reports its best PrSM only. Gapped tags "
                      "are not used, with the raw spectra two more paths per candidate protein and extension mode are scored on them (the "
                      "next-ranked within one blind modification's penalty of the best), and at least one residual round of chimeric_rounds is searched (co-isolated "
@@ -667,7 +670,7 @@ void FLASHTnTAlgorithm::setDefaultParams_()
                      "With native: log one line per spectrum, search round and source (sequence tags, sliding ladders, precursor ladders), "
                      "starting with 'NativeMargin' and tab-separated: scan, round (first or residual), source, candidates, best target score "
                      "(-1: no target candidate), best decoy score, whether a decoy candidate was found (0: its score is taken from the last "
-                     "ranked candidate, or 0), the candidates kept, the margin a candidate needs and the stricter margin of a sliding ladder "
+                     "ranked candidate of a truncated ranking; without that bound no candidate is kept and the score is 0), the candidates kept, the margin a candidate needs and the stricter margin of a sliding ladder "
                      "with an undetermined terminus. For checks of the decoy margin (targets and decoys beyond each other by the margin "
                      "in searches of null databases). The search and the output files are unchanged.",
                      {"advanced"});
@@ -677,9 +680,10 @@ void FLASHTnTAlgorithm::setDefaultParams_()
                      "decoy precursors. With true, spectra whose PrSM took its mass from MS1 are searched again with the decoy precursor mass of "
                      "their isolation window instead (with a raw mzML as -in, FLASHTnT has FLASHDeconv make them; a deconvolved mzML must come "
                      "from FLASHDeconv -FD:precursor_FDR true). When that search gives a PrSM reporting the decoy mass, the decoy precursor "
-                     "wins if its precursor score (FLASHDeconv's Qscore) is higher than the precursor's; the winning decoy PrSM replaces the "
-                     "spectrum's MS1-based PrSMs of its blind-modification group and counts as a decoy in the FDR, at the proteoform level only "
-                     "against proteoforms whose mass came from MS1. PrSMs with masses from fragment pairs or without a mass are not affected.");
+                     "wins if its precursor score (FLASHDeconv's Qscore) is higher than the precursor's; the spectrum then reports the winning decoy "
+                     "PrSM alone, which counts as a decoy in the FDR, at the proteoform level only against proteoforms whose mass came from MS1 "
+                     "(of its blind-modification group). Spectra the decoy precursor does not win keep their PrSMs; decoy precursor PrSMs do not "
+                     "enter the choice of a spectrum's PrSM.");
   defaults_.setValidStrings("precursor_FDR", {"true", "false"});
   defaults_.setValue("chimeric_rounds", 0,
                      "Residual search of chimeric spectra: rounds after the first search (0: off). In each round, every spectrum with a PrSM (target or "
@@ -2062,8 +2066,12 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
              mi_pl_isotope = registry.registerName("PrecursorLadderIsotope"), mi_entry_of_kept = registry.registerName("EntryOfKeptProtein"),
              mi_description = registry.registerName("Description"), mi_margin = registry.registerName("DecoyMargin"),
              mi_native_margin = registry.registerName("NativeMargin");
+  // FLASHTagger owns every candidate source of the search: the sequence tags (tagged per spectrum by FLASHTaggerAlgorithm::run), and
+  // the database indexes of the gapped tags and the mass ladders below, which this instance holds for the whole search. The cascade
+  // (which source is searched for which spectrum, and in which order) stays here.
+  FLASHTaggerAlgorithm candidate_tagger;
   // gapped tags (only for spectra in which no sequence tag proposes a protein); their tags are kept per spectrum until appended to tags_
-  FLASHGappedTaggerAlgorithm gapped_tagger;
+  FLASHGappedTaggerAlgorithm& gapped_tagger = candidate_tagger.getGappedTagger();
   lap();
   if (gapped_mode_ != "off")
   {
@@ -2111,7 +2119,7 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
   const int native_source_count = 2 + (use_precursor_ladders ? 1 : 0);
   const double source_margin = native_source_correction_ ? std::log10((double)native_source_count) : 0.0;
   const double run_margin = native_margin + std::log10((double)std::max(dspecs.size(), (Size)1)) + source_margin;
-  MassLadderAlgorithm mass_ladders;
+  MassLadderAlgorithm& mass_ladders = candidate_tagger.getMassLadders();
   mass_ladders.setSlidingSingleSeries(sliding_single_series_);
   // the sliding ladders of native mode read the runs of standard residues of the precursor ladders
   lap();
@@ -2194,7 +2202,7 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
     for (double v : ladder_decoy_shifts) listed += " " + StringUtils::number(v, 6);
     OPENMS_LOG_INFO << "Native: sliding-ladder decoys are the spectrum's masses moved by " << ladder_decoy_shifts.size() << " shifts (Da):" << listed << std::endl;
   }
-  std::unique_ptr<MassLadderAlgorithm> reverse_ladders;
+  MassLadderAlgorithm* reverse_ladders = nullptr; // FLASHTagger's reversed-sequence ladders, when created
   if (native_rule && native_ladder_decoys_ == 1)
   {
     std::vector<std::string> reversed_seqs;
@@ -2205,7 +2213,7 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
       if (r.size() > 3) std::reverse(r.begin() + 2, r.end());
       reversed_seqs.push_back(std::move(r));
     }
-    reverse_ladders = std::make_unique<MassLadderAlgorithm>();
+    reverse_ladders = &candidate_tagger.createReverseMassLadders();
     reverse_ladders->setSlidingSingleSeries(sliding_single_series_);
     reverse_ladders->buildIndex(reversed_seqs, param_.getValue("ion_type").toStringVector(), false, true, nullptr, terminal_mods, max_var_mod_count);
     OPENMS_LOG_INFO << "Native: sliding-ladder decoys are " << reversed_seqs.size() << " reversed target sequences (first two residues kept)" << std::endl;
@@ -2240,6 +2248,9 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
   const std::vector<std::string> native_sources {"sequence tags", "sliding ladders", "precursor ladders"};
   std::vector<std::atomic<Size>> native_kept(native_sources.size());
   for (auto& k : native_kept) k = 0;
+  // candidates above the margin that are not kept because their source found no decoy candidate in the spectrum (nativeCut)
+  std::vector<std::atomic<Size>> native_no_decoy(native_sources.size());
+  for (auto& k : native_no_decoy) k = 0;
   // Target proteins (setTargetProteins): the entries of the proteins known to be in the sample. With them, @p margins gets, per kept
   // candidate, its score minus the best decoy's (DecoyMargin). In the target round (target_round, after the search), only the candidates of
   // target proteins are kept, whatever their margin: the proteins are known, and the margin says whether the spectrum alone would have
@@ -2296,8 +2307,12 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
     }
     if (decoy_score >= 0) best_decoy = decoy_score;
     const bool decoy_found = best_decoy >= 0;
+    // Without a decoy candidate of the source in the spectrum there is no decoy score to stand above: the margin would be a threshold on
+    // the score alone, so no candidate is kept. A truncated ranking still bounds the decoys (none scored above its last candidate).
+    const bool no_decoy_bound = ! decoy_found && ! (truncated && ! cands.empty());
     if (best_decoy < 0) best_decoy = truncated && ! cands.empty() ? (double)score_of(cands.back()) : 0.0;
     const Size n = cands.size();
+    Size unsupported = 0;
     std::remove_reference_t<decltype(cands)> kept;
     std::string names;
     margins.clear();
@@ -2312,6 +2327,11 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
       }
       if ((int)kept.size() >= max_protein_hits_ || score_of(c) < best_decoy + run_margin) break;
       if (is_decoy(c)) continue;
+      if (no_decoy_bound)
+      {
+        if (++unsupported >= (Size)max_protein_hits_) break;
+        continue;
+      }
       names += std::string(kept.empty() ? " " : ", ") + fasta_entry[protein_of(c)].identifier + " " + StringUtils::number(score_of(c), 1);
       margins.push_back((double)score_of(c) - best_decoy); // NativeMargin of every kept candidate; DecoyMargin with target proteins
       kept.push_back(std::move(c));
@@ -2322,8 +2342,10 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
       return;
     }
     native_kept[source] += kept.size();
+    native_no_decoy[source] += unsupported;
     note += "; " + native_sources[source] + ": " + StringUtils::toStr(n) + " candidates, best decoy " + StringUtils::number(best_decoy, 1) + ", kept " +
             StringUtils::toStr(kept.size()) + names;
+    if (unsupported > 0) note += " (" + StringUtils::toStr(unsupported) + " above the margin not kept: no decoy candidate)";
     if (native_margin_report_)
     {
       note += '\x1f' + native_sources[source] + '\t' + StringUtils::toStr(n) + '\t' + StringUtils::number(best_target, 3) + '\t' +
@@ -3150,6 +3172,12 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
         OPENMS_LOG_INFO << (k ? ", " : " ") << native_sources[k] << " " << (Size)native_kept[k];
       }
       OPENMS_LOG_INFO << " (" << dspecs.size() << " spectra)" << std::endl;
+      OPENMS_LOG_INFO << "Native candidates above the margin not kept, their source having found no decoy candidate in the spectrum:";
+      for (Size k = 0; k < native_sources.size(); k++)
+      {
+        OPENMS_LOG_INFO << (k ? ", " : " ") << native_sources[k] << " " << (Size)native_no_decoy[k];
+      }
+      OPENMS_LOG_INFO << std::endl;
       // the evidence per spectrum, for the few spectra of a native run
       for (Size d = 0; d < dspecs.size() && dspecs.size() <= 20; d++)
       {
@@ -3278,13 +3306,17 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
   // The q-values for the choice of a spectrum's PrSM (keepBestPerSpectrum_), per PrSM of @p hits: the PrSMs of each FDR class are counted
   // against the decoys of that class, with the best PrSM of the class per spectrum (targets and decoys compete), before any PrSM is
   // chosen. A PrSM that is not the best of its class in its spectrum, or is in no class, gets infinity. Without decoys every q-value is 0.
+  // Decoy precursor PrSMs are not counted and get infinity: a spectrum that a decoy precursor won reports it alone (above), and counted
+  // as decoys of the MS1-mass classes they raised those classes' choice q-values, so that a spectrum's PrSM with an MS1 mass lost to a
+  // PrSM without a mass of another protein (B. theta entrapment of the Eclip lysates with -precursor_FDR: per run 190-300 spectra with a
+  // q = 0 target without decoy precursors reported another protein with them).
   auto choiceQvalues = [&](const std::vector<ProteinHit>& hits) {
     std::vector<double> q(hits.size(), std::numeric_limits<double>::infinity());
     std::map<std::pair<int, int>, Size> best_of_class; // (class, scan)
     for (Size i = 0; i < hits.size(); i++)
     {
       const int c = fdrClassOf(hits[i]);
-      if (c < 0) continue;
+      if (c < 0 || hits[i].metaValueExists("DecoyPrecursor")) continue;
       const auto [it, fresh] = best_of_class.try_emplace({c, (int)hits[i].getMetaValue(tntKey("Scan"))}, i);
       if (! fresh && isBetterPrSM(hits[i], hits[it->second])) it->second = i;
     }
@@ -4200,7 +4232,7 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
         // Qscore, the score its own FDR compares target and decoy masses with) is higher than the precursor's. The fragments cannot decide
         // the mass: a related or wrong mass explains nearly the same ladders, only the MS1 signal tells them apart. Inputs from FLASHDeconv
         // versions that do not write the decoy precursor's score fall back to the fragment score (the higher PrSM score wins).
-        // The competition is held per blind group (no blind modification, or one or more): a decoy PrSM replaces only the spectrum's
+        // The competition is held per blind group (no blind modification, or one or more): a decoy PrSM is tested against the spectrum's
         // MS1-based PrSMs of its own group, and counts against the proteoforms of that group (the proteoform FDR below). A decoy mass that
         // fits a sequence only with a blind modification says nothing against a PrSM that matches the unmodified sequence mass, and the other
         // way round (the three lysates with decoy precursors and the MS1 noise decoy weight: of the proteoforms lost against the MS2 weight,
@@ -4246,11 +4278,12 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
           }
           if (! wins[0] && ! wins[1] && ! wins[2]) continue;
           decoy_wins++;
+          // the spectrum then reports the decoy precursor PrSM alone: its other PrSMs (those without a mass, and the MS1-based ones of a
+          // group the decoy did not win) would otherwise take the spectrum from the decoy in the choice below and hand it to another
+          // protein that the decoy precursor did not test (Eclip lysates with the B. theta entrapment: 162-186 decoy wins per run, of
+          // which 123-139 decoy precursor PrSMs were reported; the entrapment proteoforms that only the decoy precursor run reported came
+          // from such spectra)
           std::vector<ProteinHit> kept;
-          for (auto& h : spec_proteoforms[d])
-          {
-            if (! ms1Based(h) || ! wins[blindGroup(h)]) kept.push_back(std::move(h));
-          }
           for (auto& h : decoy_proteoforms[d])
           {
             const int g = blindGroup(h);
@@ -4651,8 +4684,8 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
     // (native prototype, final_all/chimeric: 55% of the masses of chance PrSMs were the first proteoform's; 6% in the residual), so its
     // per-spectrum null is lower in the residual. Every spectrum with a PrSM is searched again, whether its best PrSM is a target or a
     // decoy, so that the residual PrSMs of targets and decoys come from the same procedure; they form an FDR class per round. Per round:
-    // - removed: the masses on the path of the spectrum's best PrSM of the last round (the extension's MatchedMassIndices; with
-    //   one PrSM per spectrum its only PrSM, else (native) the best by score, then a determined mass and termini, then coverage), each also up to
+    // - removed: the masses on the path of the spectrum's PrSM of the last round (the extension's MatchedMassIndices; with
+    //   one PrSM per spectrum its only PrSM; native: of every PrSM of the last round in the spectrum, since each is reported), each also up to
     //   chimeric_isotope_offsets isotope spacings away, and its proteoform mass, all within the spectrum's tolerance. They are removed from
     //   all masses of the spectrum, and the cap max_node_cntr_ is applied again to the rest, as to the input.
     // - searched: tags of the residual (a tag found before in the scan keeps its index; new tag sequences are looked up in the database),
@@ -4716,21 +4749,56 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
           if (round > 1) all = std::move(last_all[d]);
           else if (! uncapped_masses[d].empty()) all = std::move(uncapped_masses[d]);
           else all.assign(last.begin(), last.end());
-          std::vector<double> centers; // the masses on the path of the best PrSM, and its proteoform mass
-          if (best_hit.metaValueExists(mi_matched_masses))
+          // the PrSMs whose masses are removed: the best PrSM of the spectrum; native: every PrSM of the last round in the spectrum (one per
+          // candidate protein is reported there, and each one's fragments would else stay in the residual and be searched again)
+          std::vector<Size> removed_of {(Size)best[d]};
+          if (native_)
           {
-            for (int i : best_hit.getMetaValue(mi_matched_masses).toIntList())
+            for (Size i = last_first; i < last_end; i++)
             {
-              if (i >= 0 && i < (int)last.size()) centers.push_back(last[i].getMonoMass());
+              if (i == (Size)best[d]) continue;
+              const auto it = spectrum_of_scan.find((int)proteoform_hits_[i].getMetaValue(mi_scan));
+              if (it != spectrum_of_scan.end() && it->second == d) removed_of.push_back(i);
             }
           }
-          const double proteoform_mass = best_hit.getMetaValue(mi_mass);
-          if (proteoform_mass > 0) centers.push_back(proteoform_mass);
+          // per PrSM: the masses on its path and its proteoform mass, each also chimeric_isotope_offsets isotope spacings away
+          auto removedMassesOf = [&](const ProteinHit& hit) {
+            std::vector<double> centers;
+            if (hit.metaValueExists(mi_matched_masses))
+            {
+              for (int i : hit.getMetaValue(mi_matched_masses).toIntList())
+              {
+                if (i >= 0 && i < (int)last.size()) centers.push_back(last[i].getMonoMass());
+              }
+            }
+            const double proteoform_mass = hit.getMetaValue(mi_mass);
+            if (proteoform_mass > 0) centers.push_back(proteoform_mass);
+            std::vector<double> masses;
+            masses.reserve(centers.size() * (2 * chimeric_isotope_offsets + 1));
+            for (double c : centers)
+            {
+              for (int k = -chimeric_isotope_offsets; k <= chimeric_isotope_offsets; k++) masses.push_back(c + k * isotope_spacing);
+            }
+            std::sort(masses.begin(), masses.end());
+            return masses;
+          };
+          auto removedFrom = [&](const std::vector<double>& masses) { // the number of the spectrum's masses within the tolerance of one of them
+            Size n = 0;
+            for (const auto& pg : all)
+            {
+              const double m = pg.getMonoMass(), margin = spectrum_tols[d] * 1e-6 * m;
+              const auto it = std::lower_bound(masses.begin(), masses.end(), m - margin);
+              if (it != masses.end() && *it <= m + margin) n++;
+            }
+            return n;
+          };
           std::vector<double> removed_masses;
-          removed_masses.reserve(centers.size() * (2 * chimeric_isotope_offsets + 1));
-          for (double c : centers)
+          std::string removed_log;
+          for (Size i : removed_of)
           {
-            for (int k = -chimeric_isotope_offsets; k <= chimeric_isotope_offsets; k++) removed_masses.push_back(c + k * isotope_spacing);
+            const std::vector<double> masses = removedMassesOf(proteoform_hits_[i]);
+            if (native_) removed_log += " " + std::string(proteoform_hits_[i].getAccession()) + "=" + std::to_string(removedFrom(masses));
+            removed_masses.insert(removed_masses.end(), masses.begin(), masses.end());
           }
           std::sort(removed_masses.begin(), removed_masses.end());
           std::vector<PeakGroup> kept;
@@ -4744,6 +4812,11 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
           }
           removed_count[d] += all.size() - kept.size();
           removed_total += all.size() - kept.size();
+          if (native_)
+          {
+            OPENMS_LOG_INFO << "Residual round " << round << ", scan " << dspecs[d].getScanNumber() << ": " << all.size() - kept.size() << " of "
+                            << all.size() << " masses removed for " << removed_of.size() << " PrSMs (per PrSM, the best first:" << removed_log << ")" << std::endl;
+          }
           // the protein of the best PrSM and its target-decoy partner are not proposed again in this spectrum; in native mode, where every
           // kept candidate's PrSM is reported, none of the proteins reported in the spectrum (one PrSM per protein)
           std::vector<Size> reported {(Size)(int)best_hit.getMetaValue(mi_fasta_index)};

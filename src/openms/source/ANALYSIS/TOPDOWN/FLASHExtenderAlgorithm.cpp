@@ -88,7 +88,13 @@ namespace OpenMS
                        "'Acetyl (N-term)', 'Phospho (S)'). Searched with their own count, independently of blind modifications; both can occur "
                        "in one proteoform.");
     defaults_.setValue("var_mod_file", "", "Variable modifications in TopPIC's format, one per line: name,mass,residues,position,unimod "
-                       "(residues: one-letter codes or *; position: any, N-term or C-term; # starts a comment). Added to var_mod.");
+                       "(residues: one-letter codes or *; position: any, N-term or C-term; # starts a comment). Added to var_mod. A residue field "
+                       "of the same letter twice (e.g. CC) is one modification that spans two residues of that kind: its mass is the whole "
+                       "change of both, and it costs one variable modification penalty and one count of max_var_mod_count. It is placed only "
+                       "where both residues lie in the same stretch between two matched masses of the path, and it is reported as one shift "
+                       "over that range. Needs two such residues in the proteoform; two bonds are two such modifications (two counts, four "
+                       "residues). A lone half is never placed, unlike a one-residue modification such as 'Dehydro (C)' in var_mod, which "
+                       "can sit on any single Cys. For disulfide bonds without known positions, the line: Disulfide,-2.01565,CC,any");
     defaults_.setValue("max_var_mod_count", 3, "Maximum number of variable modifications per proteoform (used only when variable modifications "
                        "are given).");
     defaults_.setMinInt("max_var_mod_count", 0);

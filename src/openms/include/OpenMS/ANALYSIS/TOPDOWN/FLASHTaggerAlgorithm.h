@@ -9,6 +9,8 @@
 #pragma once
 
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHDeconvAlgorithm.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHGappedTaggerAlgorithm.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/MassLadderAlgorithm.h>
 #include <OpenMS/CHEMISTRY/Residue.h>
 #include <OpenMS/CHEMISTRY/ResidueDB.h>
 #include <OpenMS/DATASTRUCTURES/DefaultParamHandler.h>
@@ -22,10 +24,14 @@
 namespace OpenMS
 {
 /**
-@brief De novo sequence tag finding and database matching algorithm for Top Down proteomics. The sequence tags are
- generated on deconvolved spectrum (DeconvolvedSpectrum instance) quickly in the descending order of
+@brief FLASHTagger: candidate generation for Top Down proteomics, the one entry point for every candidate source of FLASHTnT.
+ Sequence tags are generated on a deconvolved spectrum (DeconvolvedSpectrum instance) quickly in the descending order of
  scores. The typical length of a tag ranges from 3 to 5 (user specified) and the tags are used to
  filter out protein candidates from the input fasta entries.
+ The other candidate sources are owned here as well: mass ladders (terminal, precursor-anchored and sliding ladders,
+ MassLadderAlgorithm; getMassLadders, and getReverseMassLadders for the reversed-sequence decoys of the sliding ladders) and gapped
+ tags (FLASHGappedTaggerAlgorithm; getGappedTagger). They are database indexes, built once per search and searched per spectrum; they
+ are created on first use, so an instance that only tags spectra (run, fillTags) carries none of them, and a copy carries none.
 @ingroup Topdown
 */
 
@@ -38,14 +44,28 @@ public:
   /// destructor
   ~FLASHTaggerAlgorithm() override = default;
 
-  /// copy constructor
+  /// copy constructor: the parameters only; the candidate-source indexes (mass ladders, gapped tags) are not copied
   FLASHTaggerAlgorithm(const FLASHTaggerAlgorithm&);
 
   /// move constructor
   FLASHTaggerAlgorithm(FLASHTaggerAlgorithm&& other) = default;
 
-  /// assignment operator
+  /// assignment operator: the parameters only (as the copy constructor); the candidate-source indexes are left as they are
   FLASHTaggerAlgorithm& operator=(const FLASHTaggerAlgorithm& other);
+
+  /// the mass ladders (terminal, precursor-anchored and sliding ladders) of this search; created empty on first use, indexed by its
+  /// buildIndex and searched with its search functions
+  MassLadderAlgorithm& getMassLadders();
+
+  /// the sliding ladders of the reversed target sequences, the decoys of the sliding-ladder source of native mode (native_ladder_decoys
+  /// reverse); nullptr until createReverseMassLadders
+  MassLadderAlgorithm* getReverseMassLadders();
+
+  /// create (or recreate, empty) the sliding ladders of the reversed target sequences; returned for their buildIndex
+  MassLadderAlgorithm& createReverseMassLadders();
+
+  /// the gapped tags of this search; created with its default parameters on first use, set up by its setParameters and buildIndex
+  FLASHGappedTaggerAlgorithm& getGappedTagger();
 
   /**
     @brief Generate the tags from the input deconvolved spectrum with given ppm tolerance
@@ -200,6 +220,8 @@ private:
   void updateEdgeMasses_();
   Size getVertex_(int index, int path_score, int level, int iso_level, int gap_level) const;
   int getIndex_(Size vertex) const;
+  /// tag length (level) of a vertex; a residue or gap edge goes from level l + 1 to level l, a sink edge stays at one level
+  int getLevel_(Size vertex) const;
 
   static void getScoreAndMatchCount_(const std::vector<int>& spec_vec,
                               const std::unordered_set<int>& pro_vec,
@@ -241,5 +263,10 @@ private:
   int max_gap_count_ = 0;
   int max_aa_in_gap_ = 2;
   double max_edge_mass_ = 0;
+
+  /// candidate sources beside the sequence tags (database indexes), created on first use
+  std::unique_ptr<MassLadderAlgorithm> mass_ladders_;
+  std::unique_ptr<MassLadderAlgorithm> reverse_mass_ladders_;
+  std::unique_ptr<FLASHGappedTaggerAlgorithm> gapped_tagger_;
 };
 } // namespace OpenMS
