@@ -564,7 +564,10 @@ namespace
     // 7. Run FLASHExtender for path-based validation
     FLASHExtenderAlgorithm extender;
     extender.setParameters(FragmentAnalysis::buildExtenderParam(config_, ion_types_str, max_mod_mass));
-    extender.run(hits, dspec, spec_vec, vec_pro, rev_vec_pro, tags, ppm_tolerance, false);
+    // the masses in the iteration order of the sets above (FLASHExtenderAlgorithm::run)
+    const std::vector<std::vector<int>> vec_ordered = {std::vector<int>(vec_pro[0].begin(), vec_pro[0].end())},
+                                        rev_vec_ordered = {std::vector<int>(rev_vec_pro[0].begin(), rev_vec_pro[0].end())};
+    extender.run(hits, dspec, spec_vec, vec_ordered, rev_vec_ordered, tags, ppm_tolerance, false);
 
     std::vector<ProteinHit> proteoform_hits;
     extender.fillProteoforms(proteoform_hits);

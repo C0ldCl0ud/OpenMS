@@ -59,15 +59,16 @@ public:
    * @param hits the candidate protein hits
    * @param dspec the deconvolved spectrum
    * @param spec_vec
-   * @param vec_pro
-   * @param rev_vec_pro
+   * @param vec_pro per protein, its rounded prefix residue sums, in the iteration order of an unordered_set built by inserting them
+   * (getBestMassShift_ breaks ties by that order)
+   * @param rev_vec_pro the same for the suffix residue sums
    * @param tags the sequence tags from FLASHTaggerAlgorithm
    * @param ppm mass ppm tolerance
    * @param multiple_hits_per_spec should multiple proteins be considered per spectrum or only the best protein should be considered?
    */
   void run(std::vector<ProteinHit>& hits,
-           const DeconvolvedSpectrum& dspec, const std::vector<int>& spec_vec, const std::vector<std::unordered_set<int>>& vec_pro,
-           const std::vector<std::unordered_set<int>>& rev_vec_pro, const std::vector<FLASHHelperClasses::Tag>& tags, double ppm, bool multiple_hits_per_spec);
+           const DeconvolvedSpectrum& dspec, const std::vector<int>& spec_vec, const std::vector<std::vector<int>>& vec_pro,
+           const std::vector<std::vector<int>>& rev_vec_pro, const std::vector<FLASHHelperClasses::Tag>& tags, double ppm, bool multiple_hits_per_spec);
 
   /// names of the variable modifications, in the order of the var_mod_penalty parameter
   std::vector<std::string> getVariableModificationNames() const
@@ -460,7 +461,7 @@ private:
   void updateHitInformation_(const DeconvolvedSpectrum& dspec, HitInformation& hi,
                    double max_mass);
 
-  static int getBestMassShift_(const std::vector<int>& spec_vec, const std::unordered_set<int>& pro_vec);
+  static int getBestMassShift_(const std::vector<int>& spec_vec, const std::vector<int>& pros);
 
   /// of the placements @p positions of @p tag on @p seq (by its letters), those whose residues, with the fixed modifications @p fixed
   /// (position in @p seq, mass), have the mass span of the tag's masses; a tag with lowercase letters is only kept off fixed residues

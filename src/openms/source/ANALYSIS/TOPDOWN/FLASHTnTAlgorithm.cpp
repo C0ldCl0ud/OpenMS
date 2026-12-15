@@ -1361,12 +1361,13 @@ void FLASHTnTAlgorithm::setProteinQvalues_(const std::vector<int>& hit_class, co
 }
 
 void FLASHTnTAlgorithm::vectorizeProteinSequence_(const std::vector<std::string>& cleaned_protein_seqs,
-                                                     std::vector<std::unordered_set<int>>& vec_pro,
-                                                     std::vector<std::unordered_set<int>>& rev_vec_pro,
+                                                     std::vector<std::vector<int>>& vec_pro,
+                                                     std::vector<std::vector<int>>& rev_vec_pro,
                                                      const std::vector<std::vector<std::pair<int, double>>>* fixed)
 {
-  // proteins in parallel; each set is a copy of one built by the same insertions, as push_back copied it, so that it iterates in the same
-  // order (FLASHExtenderAlgorithm::getBestMassShift_ breaks ties by that order)
+  // proteins in parallel; each set is a copy of one built by the same insertions, as push_back copied it, and is kept as its values in
+  // its iteration order (FLASHExtenderAlgorithm::getBestMassShift_ breaks ties by that order): 4 bytes per mass instead of a hash node
+  // (human UniProtKB XML, 223302 entries: 15 GB -> 1.5 GB)
   const Size first = vec_pro.size(), rev_first = rev_vec_pro.size();
   vec_pro.resize(first + cleaned_protein_seqs.size());
   rev_vec_pro.resize(rev_first + cleaned_protein_seqs.size());
@@ -1406,8 +1407,9 @@ void FLASHTnTAlgorithm::vectorizeProteinSequence_(const std::vector<std::string>
       int vindex = int(round(mass));
       rev_vec.insert(vindex);
     }
-    vec_pro[first + k] = std::unordered_set<int>(vec);
-    rev_vec_pro[rev_first + k] = std::unordered_set<int>(rev_vec);
+    const std::unordered_set<int> vec_copy(vec), rev_copy(rev_vec);
+    vec_pro[first + k].assign(vec_copy.begin(), vec_copy.end());
+    rev_vec_pro[rev_first + k].assign(rev_copy.begin(), rev_copy.end());
   }
 }
 
@@ -1469,7 +1471,7 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
   // per distinct tag sequence (tag_id_of: its position in tag_db): the proteins (index in fasta), positions and flanking masses of its hits
   struct TagDbHits
   {
-    std::vector<Size> proteins, positions;
+    std::vector<std::uint32_t> proteins, positions; // 32 bits (human UniProtKB XML, 223302 entries: 8.5 GB of hits -> 6.2 GB)
     std::vector<double> n_flanking_masses, c_flanking_masses;
   };
   std::unordered_map<std::string, Size> tag_id_of;
@@ -1966,12 +1968,22 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
             }
           }
           auto& th = *hits_of[h.needle_index];
-          th.proteins.push_back(h.protein);
-          th.positions.push_back(h.query_pos);
+          th.proteins.push_back((std::uint32_t)h.protein);
+          th.positions.push_back((std::uint32_t)h.query_pos);
           th.n_flanking_masses.push_back(nmass);
           th.c_flanking_masses.push_back(cmass);
         }
       }
+    }
+    // the vectors grew by appending: their spare capacity released
+#pragma omp parallel for schedule(dynamic, 64)
+    for (SignedSize j = 0; j < (SignedSize)seqs.size(); j++)
+    {
+      auto& th = *hits_of[j];
+      th.proteins.shrink_to_fit();
+      th.positions.shrink_to_fit();
+      th.n_flanking_masses.shrink_to_fit();
+      th.c_flanking_masses.shrink_to_fit();
     }
 
     endProgress();
@@ -1987,7 +1999,7 @@ void FLASHTnTAlgorithm::run(const MSExperiment& map, const std::vector<FASTAFile
     index_clock = now;
     return s;
   };
-  std::vector<std::unordered_set<int>> vec_pro, rev_vec_pro;
+  std::vector<std::vector<int>> vec_pro, rev_vec_pro;
   vectorizeProteinSequence_(cleaned_protein_seqs, vec_pro, rev_vec_pro, with_fixed ? &cleaned_fixed : nullptr);
   const double t_mass_sets = lap();
 
