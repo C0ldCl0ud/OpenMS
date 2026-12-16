@@ -24,7 +24,7 @@ START_TEST(FixedModifications, "$Id$")
 START_SECTION(none_is_residuedb)
 {
   const ResidueDB* rdb = ResidueDB::getInstance();
-  const Residue* unknown = rdb->getResidue(String("X"));
+  const Residue* unknown = rdb->getResidue(std::string("X"));
   for (int c = 'A'; c <= 'Z'; ++c)
   {
     if (c == 'X') continue;
@@ -88,7 +88,7 @@ END_SECTION
 START_SECTION(the_proforma_prefix_round_trips)
 {
   const FixedModifications t = FixedModifications::fromNames({"Carbamidomethyl (C)", "Oxidation (M)"});
-  TEST_EQUAL(t.proformaPrefix().hasPrefix("<["), true)
+  TEST_EQUAL(StringUtils::hasPrefix(t.proformaPrefix(), "<["), true)
   TEST_EQUAL(FixedModifications::fromProFormaPrefix(t.proformaPrefix() + "PEPTCMDE") == t, true)
   TEST_EQUAL(FixedModifications::fromProFormaPrefix("PEPTCDE").empty(), true)
   TEST_EXCEPTION(Exception::InvalidValue, FixedModifications::fromProFormaPrefix("<[+57.021464]@C>PEPTCDE")) // no accession

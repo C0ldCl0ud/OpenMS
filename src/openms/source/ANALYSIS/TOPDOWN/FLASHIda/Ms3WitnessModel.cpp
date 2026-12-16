@@ -131,7 +131,7 @@ namespace OpenMS
 
   WitnessModel WitnessModel::loadShipped()
   {
-    String path;
+    std::string path;
     try
     {
       path = File::find("FLASHIDA/ms3_w_gate.json");

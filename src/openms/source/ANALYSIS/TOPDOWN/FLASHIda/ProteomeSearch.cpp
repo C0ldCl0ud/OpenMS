@@ -84,7 +84,7 @@ namespace OpenMS
     reference_.reserve(reference.size());
     for (auto& entry : reference)
     {
-      if (String(entry.identifier).hasPrefix("DECOY"))  // FLASHTnT's decoy rule (FLASHTnTAlgorithm::run, ProteoformDatabase)
+      if (StringUtils::hasPrefix(entry.identifier, "DECOY"))  // FLASHTnT's decoy rule (FLASHTnTAlgorithm::run, ProteoformDatabase)
       {
         decoys_dropped_++;
         continue;
@@ -113,7 +113,7 @@ namespace OpenMS
     DeconvolvedSpectrum sorted = ms2;  // toSpectrum is non-const, and sorts its peaks but not its per-mass lists
     sorted.sort();
     MSSpectrum spec = sorted.toSpectrum(0, tol_ppm, false);
-    spec.setNativeID("controllerType=0 controllerNumber=1 scan=" + String(scan));  // FLASHTnT reads the scan from the native id
+    spec.setNativeID("controllerType=0 controllerNumber=1 scan=" + StringUtils::toStr(scan));  // FLASHTnT reads the scan from the native id
     spec.setMSLevel(2);
     spec.setRT(raw.getRT());
     MSExperiment one;

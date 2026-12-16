@@ -350,7 +350,7 @@ namespace OpenMS
   {
     using Match = FragmentAnalysis::TagBasedFragmentMatch;
 
-    static inline int matchFromPrSM(const ProteinHit& hit, const String& protein_sequence, const DeconvolvedSpectrum& ms2,
+    static inline int matchFromPrSM(const ProteinHit& hit, const std::string& protein_sequence, const DeconvolvedSpectrum& ms2,
                                     const std::vector<std::string>& ion_types, double ppm_tolerance,
                                     FragmentAnalysis::ProteoformMatch& result, std::vector<Match>& matches,
                                     const FixedModifications& fixed_mods = FixedModifications::none())

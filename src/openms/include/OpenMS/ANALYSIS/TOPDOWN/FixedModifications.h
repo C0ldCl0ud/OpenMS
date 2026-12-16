@@ -9,7 +9,7 @@
 #pragma once
 
 #include <OpenMS/CHEMISTRY/AASequence.h>
-#include <OpenMS/DATASTRUCTURES/String.h>
+#include <OpenMS/DATASTRUCTURES/StringUtils.h>
 #include <OpenMS/OpenMSConfig.h>
 
 #include <array>
@@ -38,8 +38,8 @@ namespace OpenMS
     {
       char residue = 0;  ///< the one-letter code it sits on
       double mass = 0;   ///< its monoisotopic mass difference
-      String accession;  ///< "UNIMOD:4" (empty if it has none)
-      String name;       ///< as given, e.g. "Carbamidomethyl (C)"
+      std::string accession;  ///< "UNIMOD:4" (empty if it has none)
+      std::string name;       ///< as given, e.g. "Carbamidomethyl (C)"
     };
 
     /// none
@@ -61,7 +61,7 @@ namespace OpenMS
      * group is resolved by its accession ("UNIMOD:4 (C)"). A string without a prefix gives an empty table.
      * @throw Exception::InvalidValue a group without a Unimod accession, or one fromNames refuses
      */
-    static FixedModifications fromProFormaPrefix(const String& proforma);
+    static FixedModifications fromProFormaPrefix(const std::string& proforma);
 
     /// no fixed modification
     bool empty() const;
@@ -82,7 +82,7 @@ namespace OpenMS
     std::vector<std::string> names() const;
 
     /// their ProForma global modifications, e.g. "<[+57.021464|UNIMOD:4]@C>" (empty if none)
-    String proformaPrefix() const;
+    std::string proformaPrefix() const;
 
     /// the same residues with the same masses
     bool operator==(const FixedModifications& other) const;

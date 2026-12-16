@@ -336,7 +336,7 @@ FLASHIda::FLASHIda(char* arg) :
       }
       // ProteomeSearch's decoy rule (FLASHTnT's DECOY prefix), checked before the database is prepared on nothing
       const bool any_target = std::any_of(reference.begin(), reference.end(),
-                                          [](const FASTAFile::FASTAEntry& e) { return !String(e.identifier).hasPrefix("DECOY"); });
+                                          [](const FASTAFile::FASTAEntry& e) { return !StringUtils::hasPrefix(e.identifier, "DECOY"); });
       if (!any_target)
         throw std::invalid_argument("Config: identification.reference" + (ident.fasta.empty() ? std::string() : " '" + ident.fasta + "'")
                                     + " has no target entry (" + std::to_string(reference.size())
@@ -345,7 +345,7 @@ FLASHIda::FLASHIda(char* arg) :
       for (const std::string& listed : config_.characterization().proteins)
       {
         const bool named = std::any_of(reference.begin(), reference.end(), [&listed](const FASTAFile::FASTAEntry& e) {
-          return !String(e.identifier).hasPrefix("DECOY") && CharacterizationConfig::proteinEntryNames(listed, e.identifier);
+          return !StringUtils::hasPrefix(e.identifier, "DECOY") && CharacterizationConfig::proteinEntryNames(listed, e.identifier);
         });
         if (!named)
           throw std::invalid_argument("Config: identification.characterization.proteins entry '" + listed

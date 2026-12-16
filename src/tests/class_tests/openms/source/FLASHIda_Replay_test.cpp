@@ -196,7 +196,7 @@ namespace
     std::string seq;
     std::vector<FragmentAnalysis::PTMSite> sites;
     if (!parseFragmentProForma(r.proforma, seq, sites)) return false;
-    const FixedModifications fixed = FixedModifications::fromProFormaPrefix(String(r.proforma));
+    const FixedModifications fixed = FixedModifications::fromProFormaPrefix(std::string(r.proforma));
     theo = MS3FragmentMatcher::computeTheoreticalMasses(seq, MS3FragmentMatcher::getMS3IonTypes(r.ion_type[0]), sites, fixed);
     length = static_cast<int>(seq.size());
     return !theo.empty();

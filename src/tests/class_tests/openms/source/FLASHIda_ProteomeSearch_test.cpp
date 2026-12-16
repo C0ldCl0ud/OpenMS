@@ -77,10 +77,10 @@ namespace
     int ms2_count = 0;
   };
 
-  int scanOf(const String& native_id)
+  int scanOf(const std::string& native_id)
   {
     const auto p = native_id.rfind("scan=");
-    return p == String::npos ? -1 : std::stoi(native_id.substr(p + 5));
+    return p == std::string::npos ? -1 : std::stoi(native_id.substr(p + 5));
   }
 
   // The engine's MS2 deconvolution of every MS2: the deconvolution section of buildJsonWithLogDir, which is
@@ -502,7 +502,7 @@ START_SECTION(authored_fixed_mod_identifies_the_itmt_fixture)
     for (Size i = 0; i < sd.mzs.size(); ++i) raw.emplace_back(Peak1D(sd.mzs[i], sd.ints[i]));
     raw.setRT(sd.rt);
     raw.setMSLevel(2);
-    const String ydfz = "MTTYDRNRNAITTGSRVMVSGTGHTGKILSIDTEGLTAEQIRRGKTVVVEGCEEKLAPLDLIRLGMN";
+    const std::string ydfz = "MTTYDRNRNAITTGSRVMVSGTGHTGKILSIDTEGLTAEQIRRGKTVVVEGCEEKLAPLDLIRLGMN";
     std::vector<FASTAFile::FASTAEntry> ref;
     ref.emplace_back("sp|P64463|YDFZ_ECOLI", "", ydfz);
     FlashTnTSettings with_fixed;
@@ -556,7 +556,7 @@ START_SECTION(without_fixed_mod_the_itmt_fixture_is_not_matched_as_well)
     for (Size i = 0; i < sd.mzs.size(); ++i) raw.emplace_back(Peak1D(sd.mzs[i], sd.ints[i]));
     raw.setRT(sd.rt);
     raw.setMSLevel(2);
-    const String ydfz = "MTTYDRNRNAITTGSRVMVSGTGHTGKILSIDTEGLTAEQIRRGKTVVVEGCEEKLAPLDLIRLGMN";
+    const std::string ydfz = "MTTYDRNRNAITTGSRVMVSGTGHTGKILSIDTEGLTAEQIRRGKTVVVEGCEEKLAPLDLIRLGMN";
     std::vector<FASTAFile::FASTAEntry> ref;
     ref.emplace_back("sp|P64463|YDFZ_ECOLI", "", ydfz);
     FlashTnTSettings with_fixed;
@@ -573,7 +573,7 @@ START_SECTION(without_fixed_mod_the_itmt_fixture_is_not_matched_as_well)
     {
       const double s_with = bestOf(with)->getScore();
       const double s_without = without.empty() ? -1.0 : bestOf(without)->getScore();
-      std::cout << "[FIXED-MOD-ITMT] best score with fixed_mod " << s_with << ", without " << (without.empty() ? String("none") : String(s_without))
+      std::cout << "[FIXED-MOD-ITMT] best score with fixed_mod " << s_with << ", without " << (without.empty() ? std::string("none") : StringUtils::toStr(s_without))
                 << std::endl;
       TEST_EQUAL(without.empty() || s_without < s_with, true)
     }
@@ -630,7 +630,7 @@ START_SECTION(the_fixed_mod_parameter_equals_the_residuedb_overwrite)
       return by_scan;
     };
     auto spansC = [](const ProteinHit& h) {
-      const String& seq = h.getSequence();
+      const std::string& seq = h.getSequence();
       const int start = h.metaValueExists("StartPosition") ? (int)h.getMetaValue("StartPosition") : 0;
       const int end = h.metaValueExists("EndPosition") ? (int)h.getMetaValue("EndPosition") : 0;
       const int first = start > 0 ? start - 1 : 0, last = end > 0 ? std::min(end, (int)seq.size()) : (int)seq.size();

@@ -1178,7 +1178,7 @@ END_SECTION
 START_SECTION(the_ladder_carries_the_fixed_mass)
 {
   const FixedModifications itmt = FixedModifications::fromNames({"iodoTMT6plex (C)"});
-  const String seq = "PEPCTIDE";  // C is residue 4 (1-based): b4.. and y5.. contain it
+  const std::string seq = "PEPCTIDE";  // C is residue 4 (1-based): b4.. and y5.. contain it
   std::map<char, std::vector<double>> plain, fixed, none;
   FragmentAnalysis::computePTMAdjustedFragmentMasses(seq, {}, {"b", "y"}, plain);
   FragmentAnalysis::computePTMAdjustedFragmentMasses(seq, {}, {"b", "y"}, none, FixedModifications::none());

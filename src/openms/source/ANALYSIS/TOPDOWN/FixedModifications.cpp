@@ -31,7 +31,7 @@ namespace OpenMS
     auto tables = std::make_shared<Tables>();
     for (const std::string& given : names)
     {
-      const String name = String(given).trim();
+      const std::string name = StringUtils::trimmed(given);
       if (name.empty()) continue;
       const ResidueModification* mod = nullptr;
       try
@@ -52,7 +52,7 @@ namespace OpenMS
       if (tables->fixed[u])
       {
         throw Exception::InvalidValue(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION,
-                                      "fixed_mod: two fixed modifications of residue " + String(origin) + ".", name);
+                                      "fixed_mod: two fixed modifications of residue " + std::string(1, origin) + ".", name);
       }
       // the mass the FLASHTnT tool's ResidueDB overwrite gave the residue: its full weight plus the modification
       Residue residue(*ResidueDB::getInstance()->getResidue(u));
@@ -64,7 +64,7 @@ namespace OpenMS
       entry.residue = origin;
       entry.mass = mod->getDiffMonoMass();
       entry.accession = mod->getUniModAccession();
-      entry.accession.substitute("UniMod:", "UNIMOD:");
+      StringUtils::substitute(entry.accession, "UniMod:", "UNIMOD:");
       entry.name = name;
       table.entries_.push_back(entry);
     }
@@ -72,7 +72,7 @@ namespace OpenMS
     return table;
   }
 
-  FixedModifications FixedModifications::fromProFormaPrefix(const String& proforma)
+  FixedModifications FixedModifications::fromProFormaPrefix(const std::string& proforma)
   {
     // <[tag]@residues> groups before the sequence; tag = "+mass|UNIMOD:n" (ProteoformDatabase::proformaTag)
     std::vector<std::string> names;
@@ -81,29 +81,29 @@ namespace OpenMS
     {
       const Size close = proforma.find('>', pos);
       const Size tag_end = proforma.find("]@", pos);
-      if (close == String::npos || tag_end == String::npos || tag_end > close || pos + 1 >= proforma.size() || proforma[pos + 1] != '[')
+      if (close == std::string::npos || tag_end == std::string::npos || tag_end > close || pos + 1 >= proforma.size() || proforma[pos + 1] != '[')
       {
         throw Exception::InvalidValue(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "a malformed ProForma global modification", proforma);
       }
-      const String tag = proforma.substr(pos + 2, tag_end - pos - 2);
-      const String residues = proforma.substr(tag_end + 2, close - tag_end - 2);
-      String accession;
-      std::vector<String> parts;
-      tag.split('|', parts);
+      const std::string tag = proforma.substr(pos + 2, tag_end - pos - 2);
+      const std::string residues = proforma.substr(tag_end + 2, close - tag_end - 2);
+      std::string accession;
+      std::vector<std::string> parts;
+      StringUtils::split(tag, '|', parts);
       if (parts.empty()) parts.push_back(tag);
-      for (const String& part : parts)
+      for (const std::string& part : parts)
       {
-        if (String(part).toUpper().hasPrefix("UNIMOD:")) accession = part;
+        if (StringUtils::hasPrefix(StringUtils::toUppered(part), "UNIMOD:")) accession = part;
       }
       if (accession.empty())
       {
         throw Exception::InvalidValue(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION,
                                       "a fixed modification without a Unimod accession: <[" + tag + "]@" + residues + ">", proforma);
       }
-      std::vector<String> sites;
-      residues.split(',', sites);
+      std::vector<std::string> sites;
+      StringUtils::split(residues, ',', sites);
       if (sites.empty()) sites.push_back(residues);
-      for (const String& site : sites) names.push_back(accession + " (" + String(site).trim() + ")");
+      for (const std::string& site : sites) names.push_back(accession + " (" + StringUtils::trimmed(site) + ")");
       pos = close + 1;
     }
     return fromNames(names);
@@ -132,7 +132,7 @@ namespace OpenMS
     if (entries_.empty()) return m;
     for (const Residue& r : seq)
     {
-      const String& code = r.getOneLetterCode();
+      const std::string& code = r.getOneLetterCode();
       if (! code.empty()) m += delta(code[0]);
     }
     return m;
@@ -151,10 +151,10 @@ namespace OpenMS
     return out;
   }
 
-  String FixedModifications::proformaPrefix() const
+  std::string FixedModifications::proformaPrefix() const
   {
-    String prefix;
-    for (const Entry& e : entries_) prefix += "<[" + ProteoformDatabase::proformaTag(e.accession, e.mass) + "]@" + String(e.residue) + ">";
+    std::string prefix;
+    for (const Entry& e : entries_) prefix += "<[" + ProteoformDatabase::proformaTag(e.accession, e.mass) + "]@" + std::string(1, e.residue) + ">";
     return prefix;
   }
 
