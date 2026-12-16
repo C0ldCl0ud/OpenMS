@@ -350,6 +350,15 @@ START_SECTION(the_whole_run_equals_the_capture_from_before_the_prepared_database
   TEST_EQUAL(hits.size() + 1, rows.size())
   std::vector<std::string> now;
   for (const auto& h : hits) now.push_back(prsmRow(h));
+  // FLASHIDA_TNT_CAPTURE=<file>: the whole run in tnt_reference.tsv's format, for a recapture the owner reviews (the CI saves
+  // it as the run's tnt-reference-capture; FDmerge merge with OpenMS 3.6, 2026-12-16)
+  if (const char* capture = std::getenv("FLASHIDA_TNT_CAPTURE"); capture != nullptr && *capture != '\0')
+  {
+    std::ofstream out(capture, std::ios::binary);
+    out << prsmHeader() << '\n';
+    for (const auto& row : now) out << row << '\n';
+    std::cout << "[PARITY] captured " << now.size() << " PrSMs to " << capture << std::endl;
+  }
   const auto now_by = captureByScan(now);
   const auto ref_by = captureByScan(std::vector<std::string>(rows.begin() + (rows.empty() ? 0 : 1), rows.end()));
   TEST_EQUAL(now_by.size(), ref_by.size())
