@@ -438,8 +438,6 @@ namespace OpenMS
   {
     int min_length = 3;                      ///< tag:min_length
     int max_length = 8;                      ///< tag:max_length
-    bool allow_gap = false;                  ///< tag:allow_gap (a Param string "true"/"false")
-    int max_aa_in_gap = 2;                   ///< tag:max_aa_in_gap
     /// fixed_mod: the authored names (ADR-0067) -- plus "iodoTMT6plex (C)" under quantification.scan ms3/both (ADR-0064,
     /// ADR-0067 d.7) -- passed verbatim to FLASHTnT and to the single-protein
     /// matcher's Tagger and Extender (an empty list as the empty Param list, NOT their declared {""}).

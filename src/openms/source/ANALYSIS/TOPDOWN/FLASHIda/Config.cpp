@@ -731,8 +731,18 @@ namespace OpenMS
       const json flashtnt = (ident.contains("flashtnt") && !ident["flashtnt"].is_null()) ? ident["flashtnt"] : json::object();
       if (!flashtnt.is_object())
         throw std::invalid_argument("Config: identification.flashtnt must be an object.");
+      // Retired with FDmerge's FLASHTnT (the OpenMS 3.6 merge, 2026-12-16): FLASHTnT dropped tag:allow_gap and tag:max_aa_in_gap,
+      // its gapped tags search gaps of any residue count instead. A dedicated message rather than the generic unknown-key one.
+      for (const char* retired : {"allow_gap", "max_aa_in_gap"})
+      {
+        if (flashtnt.contains(retired))
+          throw std::invalid_argument(std::string("Config: identification.flashtnt.") + retired
+                                      + " is retired: FLASHTnT no longer has mass gaps in sequence tags (its gapped tags, "
+                                        "identification.flashtnt.gapped_tags, search gaps of any length). Delete the key; "
+                                        "FlashIDA/test-scripts/migrate_identification.py rewrites a method file or folder.");
+      }
       rejectUnknownKeys(flashtnt,
-          {"min_length", "max_length", "allow_gap", "max_aa_in_gap", "max_blind_mod_count", "max_mod_mass", "fixed_mod",
+          {"min_length", "max_length", "max_blind_mod_count", "max_mod_mass", "fixed_mod",
            "var_mod", "max_var_mod_count", "max_protein_hits", "gapped_tags", "terminal_ladders", "precursor_ladders",
            "skip_precursor_inference"},
           "identification.flashtnt");
@@ -741,8 +751,6 @@ namespace OpenMS
       auto authored = [&](const char* key) { return flashtnt.contains(key) && !flashtnt[key].is_null(); };
       if (authored("min_length")) ft.min_length = flashtnt["min_length"].get<int>();
       if (authored("max_length")) ft.max_length = flashtnt["max_length"].get<int>();
-      if (authored("allow_gap")) ft.allow_gap = flashtnt["allow_gap"].get<bool>();
-      if (authored("max_aa_in_gap")) ft.max_aa_in_gap = flashtnt["max_aa_in_gap"].get<int>();
       if (authored("max_blind_mod_count")) ft.max_blind_mod_count = flashtnt["max_blind_mod_count"].get<int>();
       if (authored("max_mod_mass")) ft.max_mod_mass = flashtnt["max_mod_mass"].get<double>();
       if (authored("var_mod")) ft.var_mod = flashtnt["var_mod"].get<std::vector<std::string>>();

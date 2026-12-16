@@ -106,8 +106,6 @@ START_SECTION(EveryKey_ParsesToOnDiskValue)
   // --- identification.flashtnt (genuine FLASHTnT Params; ADR-0061 moved them out of TargetingConfig) ---
   TEST_EQUAL(cfg.identification().flashtnt.min_length, j["identification"]["flashtnt"]["min_length"].get<int>())
   TEST_EQUAL(cfg.identification().flashtnt.max_length, j["identification"]["flashtnt"]["max_length"].get<int>())
-  TEST_EQUAL(cfg.identification().flashtnt.allow_gap, j["identification"]["flashtnt"]["allow_gap"].get<bool>())
-  TEST_EQUAL(cfg.identification().flashtnt.max_aa_in_gap, j["identification"]["flashtnt"]["max_aa_in_gap"].get<int>())
   TEST_EQUAL(cfg.identification().flashtnt.max_blind_mod_count, j["identification"]["flashtnt"]["max_blind_mod_count"].get<int>())
   TEST_REAL_SIMILAR(cfg.identification().flashtnt.max_mod_mass, j["identification"]["flashtnt"]["max_mod_mass"].get<double>())
   // fixed_mod (ADR-0067): the reference authors iodoTMT6plex on C, and Config builds it into the table.

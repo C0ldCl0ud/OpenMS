@@ -39,8 +39,6 @@ namespace OpenMS
     static const std::vector<std::pair<std::string, std::string>> names = {
       {"min_length", "tag:min_length"},
       {"max_length", "tag:max_length"},
-      {"allow_gap", "tag:allow_gap"},
-      {"max_aa_in_gap", "tag:max_aa_in_gap"},
       {"fixed_mod", "fixed_mod"},
       {"max_blind_mod_count", "max_blind_mod_count"},
       {"max_mod_mass", "max_mod_mass"},
@@ -67,8 +65,6 @@ namespace OpenMS
     Param p = defaultParameters();
     p.setValue(name("min_length"), s.min_length);
     p.setValue(name("max_length"), s.max_length);
-    p.setValue(name("allow_gap"), flag(s.allow_gap));
-    p.setValue(name("max_aa_in_gap"), s.max_aa_in_gap);
     p.setValue(name("fixed_mod"), s.fixed_mod);
     p.setValue(name("max_blind_mod_count"), s.max_blind_mod_count);
     p.setValue(name("max_mod_mass"), s.max_mod_mass);

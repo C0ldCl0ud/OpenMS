@@ -274,7 +274,7 @@ namespace OpenMS
 
     /// Build the FLASHTagger Param used by every FLASHIda tag-generation site.
     /// Starts from FLASHTaggerAlgorithm's own defaults and sets exactly ion_type, min_length,
-    /// max_length, allow_gap, max_aa_in_gap and fixed_mod from @p config's targeting section.
+    /// max_length and fixed_mod from @p config's targeting section.
     /// @p ion_types is supplied by the caller (each site derives it from its own fragmentation
     /// method). fixed_mod is set UNCONDITIONALLY: an empty config list yields an empty Param list,
     /// deliberately NOT the algorithm's declared {""} placeholder.

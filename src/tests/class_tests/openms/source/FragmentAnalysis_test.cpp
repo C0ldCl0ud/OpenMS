@@ -341,7 +341,7 @@ namespace
 )";
 
   // Param-builder fixture: every flashtnt key the tagger builder reads carries a NON-default value
-  // (min_length 4 != 3, max_length 9 != 8, allow_gap true != false, max_aa_in_gap 3 != 2), so a
+  // (min_length 4 != 3, max_length 9 != 8), so a
   // dropped setValue in buildTaggerParam cannot pass by accident. fixed_mod is [] -- the only value
   // Config accepts since ADR-0061 push 4c -- which differs from the Tagger's declared {""}.
   // NOTE the custom JSON delimiter -- keep it. A fixture carrying a parenthesised modification name
@@ -397,8 +397,6 @@ namespace
     "flashtnt": {
       "min_length": 4,
       "max_length": 9,
-      "allow_gap": true,
-      "max_aa_in_gap": 3,
       "fixed_mod": []
     },
     "characterization": {
@@ -783,8 +781,8 @@ START_SECTION(buildTaggerParam_sets_every_key)
 
   TEST_EQUAL((int)p.getValue("min_length"), 4)
   TEST_EQUAL((int)p.getValue("max_length"), 9)
-  TEST_STRING_EQUAL(p.getValue("allow_gap").toString(), std::string("true"))
-  TEST_EQUAL((int)p.getValue("max_aa_in_gap"), 3)
+  TEST_STRING_EQUAL(p.getValue("allow_gap").toString(), std::string("false"))  // retired keys: the Tagger's defaults
+  TEST_EQUAL((int)p.getValue("max_aa_in_gap"), 2)
 
   auto ion_types = p.getValue("ion_type").toStringVector();
   TEST_EQUAL((int)ion_types.size(), 2)

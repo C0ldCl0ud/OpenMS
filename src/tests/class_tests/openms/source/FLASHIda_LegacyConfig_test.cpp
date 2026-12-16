@@ -808,7 +808,7 @@ START_SECTION(flashtnt_unset_keys_take_flashtnt_defaults)
   const Param tnt = FLASHTnTAlgorithm().getDefaults();
   const Param realtime = ProteomeSearch::defaultParameters();
   const auto& knobs = ProteomeSearch::knobNames();
-  TEST_EQUAL(knobs.size(), 14)
+  TEST_EQUAL(knobs.size(), 12)
 
   std::set<std::string> keys, names;
   for (const auto& [key, name] : knobs)
@@ -849,7 +849,7 @@ START_SECTION(flashtnt_unset_keys_take_flashtnt_defaults)
 
   // Every knob authored at a value that is not FLASHTnT's default reaches its FLASHTnT name.
   const std::string authored = R"JSON({ "reference": { "sequence": "PEPTIDEK" }, "flashtnt": {
-      "min_length": 4, "max_length": 9, "allow_gap": true, "max_aa_in_gap": 3,
+      "min_length": 4, "max_length": 9,
       "max_blind_mod_count": 2, "max_mod_mass": 616.5,
       "var_mod": ["Oxidation (M)", "Acetyl (N-term)"], "max_var_mod_count": 1, "max_protein_hits": 7,
       "gapped_tags": "off", "terminal_ladders": false, "precursor_ladders": false,
@@ -857,8 +857,6 @@ START_SECTION(flashtnt_unset_keys_take_flashtnt_defaults)
   const std::vector<std::pair<std::string, ParamValue>> expected = {
     {"min_length", ParamValue(4)},
     {"max_length", ParamValue(9)},
-    {"allow_gap", ParamValue("true")},
-    {"max_aa_in_gap", ParamValue(3)},
     {"fixed_mod", ParamValue(std::vector<std::string>{"Carbamidomethyl (C)"})},
     {"max_blind_mod_count", ParamValue(2)},
     {"max_mod_mass", ParamValue(616.5)},
@@ -891,6 +889,15 @@ START_SECTION(flashtnt_unset_keys_take_flashtnt_defaults)
     const std::string msg = loadError(withIdentification(
         R"({ "reference": { "sequence": "PEPTIDEK" }, "flashtnt": { "gapped_tags": ")" + v + R"(" } })"));
     TEST_EQUAL(contains(msg, "identification.flashtnt.gapped_tags"), true)
+  }
+
+  // Retired with FDmerge's FLASHTnT, which dropped tag:allow_gap and tag:max_aa_in_gap: refused with a migration message,
+  // at their old defaults too.
+  for (const std::string retired : {std::string(R"("allow_gap": false)"), std::string(R"("max_aa_in_gap": 2)")})
+  {
+    const std::string msg = loadError(withIdentification(R"({ "reference": { "sequence": "PEPTIDEK" }, "flashtnt": { )" + retired + " } }"));
+    TEST_EQUAL(contains(msg, "is retired"), true)
+    TEST_EQUAL(contains(msg, "migrate_identification.py"), true)
   }
 }
 END_SECTION

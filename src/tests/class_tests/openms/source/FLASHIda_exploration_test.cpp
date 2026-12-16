@@ -1473,7 +1473,7 @@ namespace
   },
   "identification": {
     "reference": { "sequence": "MGDVEKGKKIFVQKCAQCHTVEKGGKHKTGPNLHGLFGRKTGQAPGFTYTDANKNKGITWKEETLMEYLENPKKYIPGTKMIFAGIKKKTEREDLIAYLKKATNE" },
-    "flashtnt": { "min_length": 3, "max_length": 8, "allow_gap": false, "max_aa_in_gap": 2, "fixed_mod": [],
+    "flashtnt": { "min_length": 3, "max_length": 8, "fixed_mod": [],
                   "max_blind_mod_count": 2, "max_mod_mass": 700 },
     "characterization": { "mode": "ambiguity", "max_targets": 3, "fragment_charges": "multiplexed" }
   },

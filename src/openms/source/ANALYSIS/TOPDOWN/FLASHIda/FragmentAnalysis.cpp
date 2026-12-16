@@ -114,8 +114,6 @@ namespace
     p.setValue("ion_type", ion_types);
     p.setValue("min_length", config.identification().flashtnt.min_length);
     p.setValue("max_length", config.identification().flashtnt.max_length);
-    p.setValue("allow_gap", config.identification().flashtnt.allow_gap ? "true" : "false");
-    p.setValue("max_aa_in_gap", config.identification().flashtnt.max_aa_in_gap);
     // Unconditional: an empty config list is passed through verbatim as an empty Param list,
     // NOT left at the algorithm's declared {""} placeholder.
     p.setValue("fixed_mod", config.identification().flashtnt.fixed_mod);
