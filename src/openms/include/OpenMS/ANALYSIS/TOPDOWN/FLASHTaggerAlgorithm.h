@@ -68,6 +68,12 @@ public:
   /// the gapped tags of this search; created with its default parameters on first use, set up by its setParameters and buildIndex
   FLASHGappedTaggerAlgorithm& getGappedTagger();
 
+  /// read-only access to the indexes above, for searches that share them (a prepared FLASHTnTAlgorithm run, ADR-0061 d.3): the mass
+  /// ladders and the gapped tags must have been created (by the non-const getters); the reversed-sequence ladders are nullptr if not
+  const MassLadderAlgorithm& getMassLadders() const;
+  const MassLadderAlgorithm* getReverseMassLadders() const;
+  const FLASHGappedTaggerAlgorithm& getGappedTagger() const;
+
   /**
     @brief Generate the tags from the input deconvolved spectrum with given ppm tolerance
     @param deconvolved_spectrum deconvolved spectrum from FLASHDeconv

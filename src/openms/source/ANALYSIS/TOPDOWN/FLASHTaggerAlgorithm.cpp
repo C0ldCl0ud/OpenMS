@@ -8,6 +8,7 @@
 
 #include <OpenMS/ANALYSIS/TOPDOWN/DeconvolvedSpectrum.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHTaggerAlgorithm.h>
+#include <OpenMS/CONCEPT/Exception.h>
 #ifdef _OPENMP
   #include <omp.h>
 #else
@@ -317,6 +318,23 @@ MassLadderAlgorithm& FLASHTaggerAlgorithm::createReverseMassLadders()
 FLASHGappedTaggerAlgorithm& FLASHTaggerAlgorithm::getGappedTagger()
 {
   if (gapped_tagger_ == nullptr) gapped_tagger_ = std::make_unique<FLASHGappedTaggerAlgorithm>();
+  return *gapped_tagger_;
+}
+
+const MassLadderAlgorithm& FLASHTaggerAlgorithm::getMassLadders() const
+{
+  if (mass_ladders_ == nullptr) throw Exception::NullPointer(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION);
+  return *mass_ladders_;
+}
+
+const MassLadderAlgorithm* FLASHTaggerAlgorithm::getReverseMassLadders() const
+{
+  return reverse_mass_ladders_.get();
+}
+
+const FLASHGappedTaggerAlgorithm& FLASHTaggerAlgorithm::getGappedTagger() const
+{
+  if (gapped_tagger_ == nullptr) throw Exception::NullPointer(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION);
   return *gapped_tagger_;
 }
 
