@@ -600,6 +600,7 @@ void MassLadderAlgorithm::buildIndex(const std::vector<std::string>& protein_seq
                                      int max_var_mod_count, const FixedModifications& fixed_mods)
 {
   terminal_mods_.clear();
+  met_mass_ = fixed_mods.mass('M');
   seqs_ = protein_seqs;
   occupancy_.clear();
   n_ladder_forms_.clear();
@@ -1160,7 +1161,7 @@ void MassLadderAlgorithm::searchPrecursorLadders(const std::vector<double>& mass
   // initiator Met, so their residue sums from the N-terminus (S(j), and S(j) - S(1) = S(j) - Met) are looked up in the N-terminal ladder
   // index instead of sweeping the database; each is tested as the sweep tests a window (its own segment, length, fixed modifications,
   // isotope error) and must fit the form's modifications.
-  const double met = ResidueDB::getInstance()->getResidue('M')->getMonoWeight(Residue::Internal);
+  const double met = met_mass_;
   auto startWindows = [&](const std::vector<precursor_ladder::TargetSet>& sets, const WindowForm& wf, double mass, precursor_ladder::Result& out) {
     out.hypotheses = 0;
     out.top.clear();

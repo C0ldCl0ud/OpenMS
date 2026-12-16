@@ -332,6 +332,7 @@ private:
   std::vector<double> window_deltas_; ///< setWindowDeltas
   bool delta_own_class_ = false;
   bool single_series_ = false; ///< sliding ladders: one ion series at a time (setSlidingSingleSeries)
+  double met_mass_ = 0; ///< the internal mass of Met with the fixed modifications of buildIndex (the initiator Met of the window forms)
   /// precursor ladders: per protein, its segment that starts at residue 0 (-1: none, its first residue is not a standard one)
   std::vector<long> protein_start_segment_;
   /// precursor ladders: the runs of standard residues of the database

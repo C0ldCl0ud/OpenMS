@@ -705,7 +705,7 @@ protected:
       }
       int reason = 4;
       prsm.precursor_charge = annotator.precursorChargeCap(raw_spectra[prsm.spectrum_index], prsm_masses[r], reason,
-                                                           FLASHAnnotatorAlgorithm::getProteoformMass(prsm.sequence, prsm.modifications));
+                                                           FLASHAnnotatorAlgorithm::getProteoformMass(prsm.sequence, prsm.modifications, fixed_mods));
       charge_reasons[reason]++;
     }
     const double centroid_time = seconds_(time);

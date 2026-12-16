@@ -2366,7 +2366,7 @@ namespace OpenMS
               const char aa = hit.getSequence()[p];
               const Residue* r = (aa >= 'A' && aa <= 'Z' && aa != 'X' && aa != 'B' && aa != 'Z' && aa != 'J') ? rdb->getResidue(aa) : nullptr;
               if (r == nullptr) theoretical = -1;
-              else theoretical += r->getMonoWeight(Residue::Internal);
+              else theoretical += fixed_mods_.mass(aa);
             }
             if (theoretical > 0 && hi.fixed_ != nullptr)
             {
