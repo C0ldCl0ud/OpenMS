@@ -45,7 +45,7 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/NotchSelection.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Refine.h>          // RefineCandidates for the identification refine columns (ADR-0049)
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanRole.h>
-#include <OpenMS/CONCEPT/LogStream.h>                          // OpenMS_Log_info: FLASHTnT's per-MS2 INFO lines (ADR-0061 push 4c)
+#include <OpenMS/CONCEPT/LogStream.h>                          // getGlobalLogInfo: FLASHTnT's per-MS2 INFO lines (ADR-0061 push 4c)
 #include <OpenMS/DATASTRUCTURES/ListUtils.h>
 #include <OpenMS/FORMAT/FASTAFile.h>
 
@@ -386,8 +386,9 @@ FLASHIda::FLASHIda(char* arg) :
                                               + std::string(ListUtils::concatenate(ions, ",")) + " (prepared in " + std::to_string(prepare_ms) + " ms)");
         proteomes_.emplace(ions, std::move(proteome));
       }
-      // run() prints its INFO lines per MS2 through OpenMS_Log_info; silenced once per process, before any worker runs
-      std::call_once(g_info_silenced, [] { OpenMS_Log_info.remove(std::cout); });
+      // run() prints its INFO lines per MS2 through OPENMS_LOG_INFO; silenced once per process, before any worker runs
+      // (OpenMS 3.6: a thread's log stream copies the global stream's targets when it first logs)
+      std::call_once(g_info_silenced, [] { getGlobalLogInfo().remove(std::cout); });
 
       const int threads = ident.search_threads;
       search_pool_ = std::make_unique<SearchPool>(threads, static_cast<size_t>(kSearchBacklogPerThread * threads), [this]
