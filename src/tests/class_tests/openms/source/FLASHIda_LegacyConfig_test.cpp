@@ -47,6 +47,14 @@ namespace
 
   bool contains(const std::string& s, const std::string& needle) { return s.find(needle) != std::string::npos; }
 
+  // FLASHTnT's precursor_ladders "auto" (its default since the OpenMS 3.6 FDmerge merge) is true unless -native
+  // (FLASHTnTAlgorithm::updateMembers_). FLASHIda never runs native, so its bool true is FLASHTnT's default (owner 2026-12-16).
+  ParamValue asFlashIda(const std::string& name, const ParamValue& v)
+  {
+    if (name == "precursor_ladders" && v.toString() == "auto") return ParamValue("true");
+    return v;
+  }
+
   // FLASHTnT's default for every knob, with ADR-0061's one deliberate difference.
   Param flashtntDefaultsWithSkipInference()
   {
@@ -828,7 +836,7 @@ START_SECTION(flashtnt_unset_keys_take_flashtnt_defaults)
     const Param p = ProteomeSearch::parametersFor(cfg.identification().flashtnt);
     for (const auto& [key, name] : knobs)
     {
-      TEST_EQUAL(p.getValue(name) == realtime.getValue(name), true)
+      TEST_EQUAL(asFlashIda(name, p.getValue(name)) == asFlashIda(name, realtime.getValue(name)), true)
       if (name == "ex:skip_precursor_inference")
       {
         TEST_STRING_EQUAL(p.getValue(name).toString(), "true")           // ADR-0061's choice
@@ -836,7 +844,7 @@ START_SECTION(flashtnt_unset_keys_take_flashtnt_defaults)
       }
       else
       {
-        TEST_EQUAL(p.getValue(name) == tnt.getValue(name), true)
+        TEST_EQUAL(asFlashIda(name, p.getValue(name)) == asFlashIda(name, tnt.getValue(name)), true)
       }
     }
     // Nothing but the knobs is touched: every other parameter stays at defaultParameters()'.
@@ -935,7 +943,7 @@ START_SECTION(flashtnt_schema_defaults_equal_flashtnt)
     const nlohmann::json& node = resolve(schema, props.at(key));
     TEST_EQUAL(node.contains("default"), true)
     if (!node.contains("default")) continue;
-    TEST_EQUAL(sameValue(defaults.getValue(name), node.at("default")), true)
+    TEST_EQUAL(sameValue(asFlashIda(name, defaults.getValue(name)), node.at("default")), true)
   }
   TEST_EQUAL(props.at("fixed_mod").contains("default") && props.at("fixed_mod").at("default") == nlohmann::json::array(), true)
 }

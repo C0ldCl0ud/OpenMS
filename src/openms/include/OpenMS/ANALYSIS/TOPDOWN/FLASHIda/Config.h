@@ -445,7 +445,7 @@ namespace OpenMS
     std::vector<std::string> fixed_mod;
     int max_blind_mod_count = 1;             ///< max_blind_mod_count
     double max_mod_mass = 500.0;             ///< max_mod_mass, Da
-    std::vector<std::string> var_mod = {"Acetyl (Protein N-term)"};  ///< var_mod
+    std::vector<std::string> var_mod = {"Acetyl (Protein N-term)", "Gln->pyro-Glu (Protein N-term Q)"};  ///< var_mod (FLASHTnT's default since the OpenMS 3.6 FDmerge merge)
     int max_var_mod_count = 3;               ///< max_var_mod_count
     int max_protein_hits = 50;               ///< max_protein_hits
     std::string gapped_tags = "fallback";    ///< gapped_tags: "off" | "fallback" (FLASHTnT's both/only are refused)
