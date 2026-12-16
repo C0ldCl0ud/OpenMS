@@ -1406,6 +1406,10 @@ namespace
   {
     nlohmann::json j = nlohmann::json::parse(closeOutCytcJson(dir, threshold, "inclusion_cytc.txt", separate));
     if (!reference.empty()) j["identification"]["reference"] = {{"sequence", reference}};
+    // Ubiquitin starts with Q after its Met: FLASHTnT's default var_mod since the OpenMS 3.6 FDmerge merge adds
+    // Gln->pyro-Glu (Protein N-term Q), which lets a cytC spectrum match it by chance. Acetyl alone keeps the wrong
+    // reference finding nothing (owner 2026-12-16).
+    if (reference == kUbiquitin) j["identification"]["flashtnt"]["var_mod"] = nlohmann::json::array({"Acetyl (Protein N-term)"});
     if (threads > 0) j["identification"]["search_threads"] = threads;
     j["ms_settings"]["ms2_rescue"] = nlohmann::json::array({etdRescue()});   // ADR-0070: a one-entry rescue set
     if (etd_first)
@@ -1473,6 +1477,8 @@ namespace
     nlohmann::json j = nlohmann::json::parse(closeOutCytcJson(dir, std::nullopt));
     if (multiplexed) j["precursor_selection"]["precursor_charges"] = "multiplexed";
     if (!reference.empty()) j["identification"]["reference"] = {{"sequence", reference}};
+    // as rescueCytcJson: Acetyl alone, so that ubiquitin (Q after its Met) is not matched through Gln->pyro-Glu by chance
+    if (reference == kUbiquitin) j["identification"]["flashtnt"]["var_mod"] = nlohmann::json::array({"Acetyl (Protein N-term)"});
     if (etd_first)
     {
       nlohmann::json& ms2 = j["ms_settings"]["ms2"];
