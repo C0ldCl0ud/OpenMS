@@ -44,6 +44,7 @@ set(sources_list_h
         FLASHIda/ScanCommandQueue.h
         FLASHIda/ScanRole.h
         FLASHIda/SearchPool.h
+        FLASHIda/Sha256.h
         FLASHIda/YieldGateSettings.h
         FLASHIdaBridgeFunctions.h
         FLASHGappedTaggerAlgorithm.h

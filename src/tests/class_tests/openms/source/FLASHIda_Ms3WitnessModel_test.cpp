@@ -18,6 +18,7 @@
 
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3WitnessModel.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3WitnessGate.h>   // the inputs read off the logs
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Sha256.h>
 
 #include <cmath>
 #include <fstream>
@@ -67,6 +68,19 @@ namespace
 } // namespace
 
 START_TEST(FLASHIda_Ms3WitnessModel, "$Id$")
+
+START_SECTION(sha256_matches_the_fips_examples)
+{
+  // FIPS 180-2 appendix B (one block, two blocks, one million 'a'), and the empty message
+  TEST_EQUAL(Sha256::hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  TEST_EQUAL(Sha256::hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  TEST_EQUAL(Sha256::hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+  TEST_EQUAL(Sha256::hex(std::string(1000000, 'a')), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+  // a length that fills the first block up to its last 8 bytes, where the padding takes a second block
+  TEST_EQUAL(Sha256::hex(std::string(56, 'a')), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+}
+END_SECTION
 
 START_SECTION(shipped_model_loads)
 {

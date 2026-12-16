@@ -10,8 +10,7 @@
 
 #include <OpenMS/SYSTEM/File.h>
 
-#include <QtCore/QByteArray>
-#include <QtCore/QCryptographicHash>
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Sha256.h>
 
 #include <algorithm>
 #include <cmath>
@@ -259,9 +258,7 @@ namespace OpenMS
       m.trees_.push_back(std::move(tr));
     }
 
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(QByteArray::fromRawData(bytes.data(), static_cast<int>(bytes.size())));
-    m.sha256_ = hash.result().toHex().toStdString();
+    m.sha256_ = Sha256::hex(bytes);
     m.sha8_ = m.sha256_.substr(0, 8);
     return m;
   }
