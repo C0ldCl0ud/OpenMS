@@ -111,6 +111,15 @@ namespace OpenMS
     defaults_.setMinFloat("precursor_mz", 0.0);
     defaults_.addTag("precursor_mz", "advanced");
 
+    defaults_.setValue(
+      "precursor_mass", 0.0,
+      "Mass of the isolated precursor ion (Da), for when the mass is known and the charge is not: the mass of what was isolated, i.e. of "
+      "the whole complex if a complex was isolated, not of a subunit. Used when -precursor_charge is 0: the precursor charge of each MSn "
+      "spectrum is then round(precursor_mass / (precursor m/z - proton mass)), with the precursor m/z of the mzML file (or -precursor_mz), "
+      "and everything else is as with -precursor_charge at that charge (positive mode). The mass only decides the charge; an average or a "
+      "monoisotopic mass gives the same charge. 0: not used.");
+    defaults_.setMinFloat("precursor_mass", 0.0);
+
     defaults_.setValue("min_cos", DoubleList {.85, .85},
                        "Cosine similarity thresholds between avg. and observed isotope pattern for MS1, 2, ...: e.g., -min_cos 0.3 0.6 to specify 0.3 "
                        "and 0.6 for MS1 and MS2, respectively.");
@@ -149,6 +158,16 @@ namespace OpenMS
                       << std::endl;
       return;
     }
+    // the charge given (precursor_charge), else the one at which the given mass of the isolated ion (precursor_mass) has the precursor m/z
+    int target_charge = target_precursor_charge_;
+    if (target_charge == 0)
+    {
+      const double mz = target_precursor_mz_ > 0 ? target_precursor_mz_ : spec.getPrecursors()[0].getMZ();
+      const double per_charge = mz - FLASHHelperClasses::getChargeMass(true);
+      if (target_precursor_mass_ <= 0 || per_charge <= 0) return;
+      target_charge = (int)std::lround(target_precursor_mass_ / per_charge);
+      if (target_charge < 1) return;
+    }
 
     // Get precursor from spectrum if available, to keep its isolation window and other metadata
     Precursor precursor;
@@ -163,15 +182,15 @@ namespace OpenMS
     }
 
     double target_precursor_mass
-      = (precursor.getMZ() - FLASHHelperClasses::getChargeMass(target_precursor_charge_ > 0)) * std::abs(target_precursor_charge_);
-    precursor.setCharge(target_precursor_charge_);
-    PeakGroup precursorPeakGroup(1, std::abs(target_precursor_charge_), target_precursor_charge_ > 0);
+      = (precursor.getMZ() - FLASHHelperClasses::getChargeMass(target_charge > 0)) * std::abs(target_charge);
+    precursor.setCharge(target_charge);
+    PeakGroup precursorPeakGroup(1, std::abs(target_charge), target_charge > 0);
     precursorPeakGroup.push_back(FLASHHelperClasses::LogMzPeak());
     precursorPeakGroup.setMonoisotopicMass(target_precursor_mass);
     precursorPeakGroup.setSNR(1.0);
 
-    precursorPeakGroup.setRepAbsCharge(std::abs(target_precursor_charge_));
-    precursorPeakGroup.setChargeSNR(std::abs(target_precursor_charge_), 1.0);
+    precursorPeakGroup.setRepAbsCharge(std::abs(target_charge));
+    precursorPeakGroup.setChargeSNR(std::abs(target_charge), 1.0);
     precursorPeakGroup.setQscore(1.0);
 
     deconvolved_spectrum_.setPrecursor(precursor);
@@ -244,14 +263,14 @@ namespace OpenMS
         for (const auto& activation_method : precursor.getActivationMethods())
         {
           deconvolved_spectrum_.setActivationMethod(activation_method);
-          if (deconvolved_spectrum_.getActivationMethod() == Precursor::HCID) { deconvolved_spectrum_.setActivationMethod(Precursor::HCD); }
+          if (deconvolved_spectrum_.getActivationMethod() == Precursor::ActivationMethod::HCID) { deconvolved_spectrum_.setActivationMethod(Precursor::ActivationMethod::HCD); }
           break;
         }
         deconvolved_spectrum_.setPrecursor(precursor);
       }
 
       // a target precursor m/z needs its charge (help of precursor_mz): without one it built a precursor of mass 0, which capped the MSn masses
-      if (target_precursor_charge_ != 0) { setTargetPrecursorCharge_(); }
+      if (target_precursor_charge_ != 0 || target_precursor_mass_ > 0) { setTargetPrecursorCharge_(); }
 
       if (deconvolved_spectrum_.getPrecursorPeakGroup().empty())
       {
@@ -320,6 +339,7 @@ namespace OpenMS
 
     target_precursor_mz_ = param_.getValue("precursor_mz");
     target_precursor_charge_ = param_.getValue("precursor_charge");
+    target_precursor_mass_ = param_.getValue("precursor_mass");
   }
 
   const FLASHHelperClasses::PrecalculatedAveragine& SpectralDeconvolution::getAveragine()
@@ -669,10 +689,40 @@ namespace OpenMS
             const int nibr
               = abs_charge > 1 ? (int)getBinNumber_(log_mz + (d > 0 ? iso_div_lower : -iso_div_lower), mz_bin_min_value_, bin_mul_factor) : 0;
             const int nibl = (int)getBinNumber_(log_mz + (d > 0 ? iso_div_upper : -iso_div_upper), mz_bin_min_value_, bin_mul_factor);
-            if (std::abs(nib - nibr) < tol_div_factor
-                || std::abs(nib - nibl)
-                     < tol_div_factor) // if different charges are not distinguishable, we ignore. Not informative and the source of the errors.
-              break;
+            // When the neighbouring isotope peak cannot tell this charge from the charges next to it (their isotope positions within the
+            // tolerance of each other: m/z x z x (z + 1) above about 100,000 at 10 ppm), the check is not informative and a source of
+            // errors, so MS1 skips it (its high charges come from chains of consecutive charges). In MSn a fragment mostly has one charge
+            // and its chain needs the same mass bin, so such fragments were lost: on Eclip_1480, FLASHDeconv reported 16% of the b and y
+            // fragments TopFD found there (charges 10-20) against 82% elsewhere, and 17% against 68% of the fragments of known proteins
+            // IsoDec found in 25 native MS2 spectra. In MSn the isotope far_k that does tell the charges apart (the difference of the
+            // spacings grows with the isotope count) is required instead, with all the isotopes up to it present, far_k within the
+            // isotope count of the averagine. With it: 64% on Eclip_1480 (identifications and entrapment unchanged), and on the expert
+            // annotation of PXD018043 precision 0.68 -> 0.75 and recall 0.42 -> 0.46 at Qscore >= 0.5 (TopFD 0.73 and 0.47).
+            int far_k = 0;
+            const bool before_d = pass_first_check;
+            if (std::abs(nib - nibr) < tol_div_factor || std::abs(nib - nibl) < tol_div_factor)
+            {
+              if (ms_level_ == 1) break;
+              const double mass_here = mz * abs_charge;
+              const int span = (int)(activeAveragine_().getLeftCountFromApex(mass_here) + activeAveragine_().getRightCountFromApex(mass_here));
+              // the spacings of this charge and the next higher one differ by this many bins per isotope; the binned positions can be
+              // tol_div_factor (2.5) bins apart only when the exact ones are more than 2 apart: no smaller k needs a look
+              const double bins_per_isotope = iso_div_by_mz * bin_mul_factor / ((double)abs_charge * (abs_charge + 1));
+              const double first_k = 2.0 / bins_per_isotope;
+              if (first_k > span) break;
+              for (int k2 = std::max(2, (int)first_k); k2 <= span; k2++)
+              {
+                const int b = (int)getBinNumber_(log_mz + std::log1p(d * k2 * iso_div_this), mz_bin_min_value_, bin_mul_factor);
+                const int br = abs_charge > 1 ? (int)getBinNumber_(log_mz + std::log1p(d * k2 * iso_div_lower), mz_bin_min_value_, bin_mul_factor) : -1000000;
+                const int bl = (int)getBinNumber_(log_mz + std::log1p(d * k2 * iso_div_upper), mz_bin_min_value_, bin_mul_factor);
+                if (std::abs(b - br) >= tol_div_factor && std::abs(b - bl) >= tol_div_factor)
+                {
+                  far_k = k2;
+                  break;
+                }
+              }
+              if (far_k == 0) break;
+            }
 
             // in MSn the neighbouring isotope peak is looked for within +-2 bins (~0.8 x the input tolerance), not within +-1 bin
             // (~0.4 x, 2 ppm at 5 ppm): on Eclip_1480 the +-1 bin window lost 11% of the real fragment envelopes (fragments of the
@@ -687,6 +737,25 @@ namespace OpenMS
                 iso_exist = true;
                 pass_first_check = true;
                 if (next_iso_bin == 0 || mz_intensities[next_iso_bin] < mz_intensities[nibt]) { next_iso_bin = nibt; }
+              }
+            }
+            if (far_k > 0 && iso_exist) // the isotopes 2..far_k of this charge must be there too
+            {
+              for (int k2 = 2; k2 <= far_k && iso_exist; k2++)
+              {
+                const int b = (int)getBinNumber_(log_mz + std::log1p(d * k2 * iso_div_this), mz_bin_min_value_, bin_mul_factor);
+                bool found = false;
+                for (int t = -iso_t; t <= iso_t && ! found; t++)
+                {
+                  const int bt = b + t;
+                  found = bt > 0 && bt < (int)binned_log_mz_peaks_.size() && binned_log_mz_peaks_[bt];
+                }
+                iso_exist = found;
+              }
+              if (! iso_exist)
+              {
+                pass_first_check = before_d;
+                next_iso_bin = 0;
               }
             }
 
@@ -1652,24 +1721,26 @@ namespace OpenMS
     // the observed intensities (the same for every offset, summed in the same order) computed once
     const int a_start = std::max(0, min_isotope_index);
     const int a_end = std::min((int)per_isotope_intensities.size(), max_isotope_index);
-    float a_norm = .0;
+    double a_norm = .0;
     for (int j = a_start; j < a_end; j++)
     {
-      a_norm += per_isotope_intensities[j] * per_isotope_intensities[j];
+      a_norm += double(per_isotope_intensities[j]) * per_isotope_intensities[j];
     }
     const int iso_size = (int)iso.size(); // read once (IsotopeDistribution::size is not inline)
+    // the norm of the averagine pattern, as in getCosine: a trimmed pattern need not have norm one (#10543)
+    double b_norm = .0;
+    for (const auto& peak : iso) b_norm += double(peak.getIntensity()) * peak.getIntensity();
     const auto cosine = [&](const int iso_offset) -> float {
-      float n = .0;
-      const float b_norm = 1.0f;
+      double n = .0;
       if (a_end - a_start < min_iso_size) { return 0; }
       for (int j = a_start; j < a_end; j++)
       {
         int i = j - iso_offset;
         if (i >= iso_size || i < 0 || iso[i].getIntensity() <= 0) { continue; }
-        else { n += per_isotope_intensities[j] * iso[i].getIntensity(); }
+        else { n += double(per_isotope_intensities[j]) * iso[i].getIntensity(); }
       }
-      if (a_norm <= 0) { return 0; }
-      return n / sqrt(a_norm * b_norm);
+      if (a_norm <= 0 || b_norm <= 0) { return 0; }
+      return float(std::clamp(n / sqrt(a_norm * b_norm), 0.0, 1.0));
     };
 
     for (int tmp_offset = -left; tmp_offset <= right; tmp_offset++)
@@ -1736,7 +1807,11 @@ namespace OpenMS
 
   float SpectralDeconvolution::getCosine(const std::vector<float>& a, int a_start, int a_end, const IsotopeDistribution& b, int offset, int min_iso_len)
   {
-    float n = .0, a_norm = .0, b_norm = 1.0f;
+    // Trimming and floating-point normalization can leave both RNA and peptide
+    // averagine patterns with a norm that is not exactly one.
+    // A cosine above one produces negative noise power in PeakGroup::updateSNR_.
+    double n = 0.0, a_norm = 0.0, b_norm = 0.0;
+    for (const auto& peak : b) b_norm += double(peak.getIntensity()) * peak.getIntensity();
     a_start = std::max(0, a_start);
     a_end = std::min((int)a.size(), a_end);
 
@@ -1748,17 +1823,17 @@ namespace OpenMS
     for (int j = a_start; j < a_end; j++)
     {
       int i = j - offset;
-      a_norm += a[j] * a[j];
+      a_norm += double(a[j]) * a[j];
 
       if (max_intensity < a[j]) { max_intensity = a[j]; }
 
       if (i >= b_size || i < 0 || b[i].getIntensity() <= 0) { continue; }
-      else { n += a[j] * b[i].getIntensity(); }
+      else { n += double(a[j]) * b[i].getIntensity(); }
     }
 
-    if (a_norm <= 0) { return 0; }
+    if (a_norm <= 0 || b_norm <= 0) { return 0; }
 
-    return n / sqrt(a_norm * b_norm);
+    return float(std::clamp(n / sqrt(a_norm * b_norm), 0.0, 1.0));
   }
 
   void SpectralDeconvolution::removeChargeErrorPeakGroups_(DeconvolvedSpectrum& dspec, const PeakGroup::TargetDecoyType& target_decoy_type) const

@@ -101,8 +101,6 @@ namespace OpenMS
     /// SpectralDeconvolution  instances for spectral deconvolution for target and decoys
     SpectralDeconvolution sd_, sd_noise_decoy_, sd_signal_decoy_;
 
-    /// to merge spectra.
-    int merge_spec_ = 0;
 
     /// forced MS level
     int forced_ms_level_ = 0;
@@ -123,7 +121,7 @@ namespace OpenMS
     /// precursors switched from the charge-SNR choice to a window mass with at least 3x its raw intensity, in this run
     Size switched_precursors_ = 0;
     /// choose the precursor of an MSn spectrum by the complementary fragment pairs among the target masses in its isolation window and,
-    /// with report_FDR, its decoy precursor among the decoy masses of the window against the chosen precursor (precursor_by_fragments)
+    /// with report_FDR, its decoy precursor among the decoy masses of the window against the chosen precursor (precursor_FDR)
     bool precursor_by_fragments_ = true;
     /// MSn spectra with several target masses in the isolation window and those whose precursor the fragments changed, in this run
     int spectra_with_several_window_masses_ = 0, precursors_by_fragments_ = 0;
@@ -132,7 +130,7 @@ namespace OpenMS
     int spectra_with_window_decoys_ = 0, decoy_precursors_by_fragments_ = 0, decoy_precursors_ = 0;
 
     /// the FLASHIda acquisition's scan_commands.tsv (ADR-0046); empty = no coupling
-    String scan_commands_file_;
+    std::string scan_commands_file_;
 
     /// mass tolerances, and minimum cosine scores per MS level
     DoubleList tols_, min_cos_;
@@ -151,33 +149,33 @@ namespace OpenMS
     /// ADR-0046: the commanded MS2 scans by scan number, each naming the survey its command was decided from
     std::map<int, ScanCommandJoin::Located> located_by_scan_;
     /// a map from native ID to precursor peak
-    std::map<String, Precursor> native_id_precursor_peak_map_;
+    std::map<std::string, Precursor> native_id_precursor_peak_map_;
     /// a map from native ID to precursor peak group
-    std::map<String, PeakGroup> native_id_precursor_peak_group_map_;
+    std::map<std::string, PeakGroup> native_id_precursor_peak_group_map_;
     /// per MSn native id, every target mass in the isolation window: its peak group and its precursor ion (the most intense peak of the
-    /// mass in the window, at the charge the window implies). The candidates among which precursor_by_fragments chooses; kept only with
-    /// precursor_by_fragments and several masses in the window
-    std::map<String, std::vector<std::pair<PeakGroup, Precursor>>> native_id_window_candidates_;
+    /// mass in the window, at the charge the window implies). The candidates among which precursor_FDR chooses; kept only with
+    /// precursor_FDR and several masses in the window
+    std::map<std::string, std::vector<std::pair<PeakGroup, Precursor>>> native_id_window_candidates_;
     /// per MSn native id, every MS1 decoy mass in the isolation window as FLASHDeconv generated it (with a peak at the charge the window
     /// implies), and whether it is a noise decoy: the challengers of the chosen precursor for the decoy precursor; kept only with
-    /// report_FDR and precursor_by_fragments
-    std::map<String, std::vector<std::pair<double, bool>>> native_id_window_decoys_;
+    /// precursor_FDR
+    std::map<std::string, std::vector<std::pair<double, bool>>> native_id_window_decoys_;
     /// per MSn spectrum: the precursor score (2D Qscore) of each window decoy mass, as scored when the window was scanned
-    std::map<String, std::map<double, double>> native_id_window_decoy_qscores_;
+    std::map<std::string, std::map<double, double>> native_id_window_decoy_qscores_;
     /// and its Qscore in that survey scan alone (1D)
-    std::map<String, std::map<double, double>> native_id_window_decoy_qscores1d_;
+    std::map<std::string, std::map<double, double>> native_id_window_decoy_qscores1d_;
     /// precursor score of the decoy precursor of each MSn spectrum (refined after the feature tracing, updatePrecursorQScores_)
-    std::map<String, double> native_id_decoy_precursor_qscore_map_;
+    std::map<std::string, double> native_id_decoy_precursor_qscore_map_;
     /// and its 1D Qscore
-    std::map<String, double> native_id_decoy_precursor_qscore1d_map_;
-    /// per MSn native id, the decoy precursor mass (with report_FDR). With precursor_by_fragments, the decoy mass of the isolation window
+    std::map<std::string, double> native_id_decoy_precursor_qscore1d_map_;
+    /// per MSn native id, the decoy precursor mass (with report_FDR). With precursor_FDR, the decoy mass of the isolation window
     /// that beat the chosen precursor by the fragments (no entry if none did); otherwise the decoy mass of the window of the highest charge
     /// SNR
-    std::map<String, double> native_id_decoy_precursor_mass_map_;
+    std::map<std::string, double> native_id_decoy_precursor_mass_map_;
     /// per MSn native id, whether that decoy precursor is a noise decoy (weighted by the noise decoy weight in an FDR)
-    std::map<String, bool> native_id_decoy_precursor_noise_map_;
+    std::map<std::string, bool> native_id_decoy_precursor_noise_map_;
     /// a map from native ID to precursor mass - intensity pair (within isolation window)
-    std::map<String, std::vector<std::tuple<double, double>>> native_id_precursor_mass_intensity_map_;
+    std::map<std::string, std::vector<std::tuple<double, double>>> native_id_precursor_mass_intensity_map_;
     /// the features of the minimum MS level when they were traced during the wave of the next (last) MS level, or the error of that
     /// tracing (runSpectralDeconvolution_); taken by runFeatureFinding_
     std::optional<std::vector<FLASHHelperClasses::MassFeature>> min_level_features_;
@@ -186,8 +184,6 @@ namespace OpenMS
     /// read dataset to update ms level information
     void updateMSLevels_(MSExperiment& map);
 
-    /// merge spectra
-    void mergeSpectra_(MSExperiment& map, uint ms_level);
 
     /// run spectral deconvolution
     void runSpectralDeconvolution_(MSExperiment& map, std::vector<DeconvolvedSpectrum>& deconvolved_spectra);

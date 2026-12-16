@@ -7,8 +7,9 @@
 // --------------------------------------------------------------------------
 
 #include <OpenMS/ANALYSIS/TOPDOWN/DeconvolvedSpectrum.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHHelperClasses.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/ProteoformDatabase.h>
-#include <OpenMS/CHEMISTRY/ProForma.h> // added for ProForma
+#include <OpenMS/CHEMISTRY/ProForma.h>
 #include <OpenMS/CONCEPT/Exception.h>
 #include <OpenMS/FORMAT/FLASHTnTFile.h>
 #include <algorithm>
@@ -34,24 +35,26 @@ void FLASHTnTFile::writeTagHeader(std::fstream& fs)
 }
 
 /// write header line for PrSM file
-void FLASHTnTFile::writePrSMHeader(std::fstream& fs, bool chimeric)
+void FLASHTnTFile::writePrSMHeader(std::fstream& fs, bool chimeric, bool targets, const std::string& ion_types)
 {
   fs << "PrSMIndex\tScan\tRetentionTime\tNumMass\tProteinAccession\tProteinDescription\tPrecursorMass\tProteoformMass\tProteoformMassFromComplementaryFragmentIonPairs\tDatabaseSequence\tProteinSequence\tProf"
-        "orma\tMatchingFragments\tCoverage(%)\tStartPosition\tEndPosition"
+        "orma\tProteoformLevel\tMatchingFragments\tCoverage(%)\tStartPosition\tEndPosition"
         "\tTagCount\tTagIndices\tModCount\tModMass\tModID\tModAccession\tModStart\tModEnd\tPrecursorQscore\tPrecursorSNR\tScore\tPrSMLevelQvalue\tProteoformLevelQvalue"
         "\tProteoformIndex\tCandidateSource\tFDRClass\tModVariable\tDecoyPrecursorWeight\tProteinLevelQvalue"
         "\tExtensionScore\tRawScore\tRawMatchedFragments\tRawFragmentHypotheses\tRawCoverage(%)"
-     << (chimeric ? "\tChimericRound\tMatchedMasses\tRemovedMasses\tResidualNullScore\tResidualScoreRatio" : "") << "\n";
+     << (chimeric ? "\tChimericRound\tMatchedMasses\tRemovedMasses\tResidualNullScore\tResidualScoreRatio\tUniqueMasses\tUniqueScore" : "")
+     << (targets ? "\tTargetProtein\tDecoyMargin" : "") << (ion_types.empty() ? "" : "\tIonTypes") << "\n";
 }
 
 /// write header line for Proteoform file
-void FLASHTnTFile::writeProHeader(std::fstream& fs, bool chimeric)
+void FLASHTnTFile::writeProHeader(std::fstream& fs, bool chimeric, bool targets, const std::string& ion_types)
 {
   fs << "ProteoformIndex\tPrSMIndices\tScan\tRetentionTime\tNumMass\tProteinAccession\tProteinDescription\tPrecursorMass\tProteoformMass\tProteoformMassFromComplementaryFragmentIonPairs\tDatabaseSequence\tProteinSequence\tProf"
-        "orma\tMatchingFragments\tCoverage(%)\tStartPosition\tEndPosition"
+        "orma\tProteoformLevel\tMatchingFragments\tCoverage(%)\tStartPosition\tEndPosition"
         "\tTagCount\tTagIndices\tModCount\tModMass\tModID\tModAccession\tModStart\tModEnd\tPrecursorQscore\tPrecursorSNR\tScore\tProteoformLevelQvalue\tCandidateSource\tFDRClass\tModVariable\tProteinLevelQvalue"
         "\tExtensionScore\tRawScore\tRawMatchedFragments\tRawFragmentHypotheses\tRawCoverage(%)"
-     << (chimeric ? "\tChimericRound\tMatchedMasses\tRemovedMasses\tResidualNullScore\tResidualScoreRatio" : "") << "\n";
+     << (chimeric ? "\tChimericRound\tMatchedMasses\tRemovedMasses\tResidualNullScore\tResidualScoreRatio\tUniqueMasses\tUniqueScore" : "") << "\tCombinedPrSMs\tCombinedCoverage(%)\tCombinedCoverageChance(%)" << (targets ? "\tTargetProtein\tDecoyMargin" : "")
+     << (ion_types.empty() ? "" : "\tIonTypes") << "\n";
 }
 
 /// write the features in regular file output
@@ -135,11 +138,11 @@ void FLASHTnTFile::writeTags(const FLASHTnTAlgorithm& tnt, double flanking_mass_
         const auto& hit_indices = matched == nullptr ? no_hits : *matched;
         std::stringstream& ss = hit_indices.empty() ? ss_without : ss_with;
 
-        String acc = "";
-        String description = "";
-        String hitindices = "";
-        String positions = "";
-        String delta_masses = "";
+        std::string acc = "";
+        std::string description = "";
+        std::string hitindices = "";
+        std::string positions = "";
+        std::string delta_masses = "";
         for (const int hit_index : hit_indices)
         {
           const auto& hit = proteoforms[hit_index];
@@ -153,10 +156,10 @@ void FLASHTnTFile::writeTags(const FLASHTnTAlgorithm& tnt, double flanking_mass_
 
           acc += hit.getAccession();
 
-          String proteindescription = hit.getMetaValue(mi_description).toString(); // as getDescription()
+          std::string proteindescription = hit.getMetaValue(mi_description).toString(); // as getDescription()
           if (proteindescription.empty()) { proteindescription = " "; }
           description += proteindescription;
-          hitindices += (String)hit.getMetaValue(mi_index);
+          hitindices += StringUtils::toStr(hit.getMetaValue(mi_index));
 
           auto pos = std::vector<int>();
           auto masses = std::vector<double>();
@@ -166,7 +169,7 @@ void FLASHTnTFile::writeTags(const FLASHTnTAlgorithm& tnt, double flanking_mass_
           int protein_start_position = hit.getMetaValue(mi_start);
           int protein_end_position = hit.getMetaValue(mi_end);
           protein_start_position--;
-          String seq = hit.getSequence();
+          std::string seq = hit.getSequence();
           // the proteoform's residues [first, last): an open terminus bounded by the database entry's processed form (EntryStart, EntryEnd
           // of a PEFF entry; else the protein's ends)
           const int first = protein_start_position >= 0 ? protein_start_position
@@ -250,18 +253,28 @@ namespace
     static const std::unordered_map<std::string, OpenMS::UInt> keys = [] {
       auto& registry = OpenMS::MetaInfoInterface::metaRegistry();
       std::unordered_map<std::string, OpenMS::UInt> k;
-      for (const char* n : {"ChimericRound", "DecoyPrecursor", "Description", "EndPosition", "ExtensionScore", "FDRClass", "GappedTag", "GivenMass", "Index", "Mass", "MatchedAA", "MatchedMassIndices", "ModificationACCs", "ModificationEnds", "ModificationIDs", "ModificationStarts", "ModificationVariable", "Modifications", "NumMass", "PrecursorLadder", "PrecursorSNR", "PrecursorScore", "ProteinQvalue", "ProteoformIndex", "ProteoformMassByFragmentMass", "RT", "RawCoverage", "RawFragmentHypotheses", "RawMatchedFragments", "RawScore", "RemovedMasses", "ResidualNullScore", "ResidualScoreRatio", "Scan", "SlidingLadder", "StartPosition", "TagIndices", "TerminalLadder", "proqvalue", "qvalue"})
+      for (const char* n : {"TargetProtein", "DecoyMargin", "ChimericRound", "CombinedCoverage", "CombinedCoverageChance", "CombinedPrSMs", "DecoyPrecursor", "Description", "EndPosition", "ExtensionScore", "FDRClass", "GappedTag", "GivenMass", "Index", "Mass", "MatchedAA", "MatchedMassIndices", "ModificationACCs", "ModificationEnds", "ModificationIDs", "ModificationStarts", "ModificationVariable", "Modifications", "NumMass", "PrecursorLadder", "PrecursorSNR", "PrecursorScore", "ProteinQvalue", "ProteoformIndex", "ProteoformLevel", "ProteoformMassByFragmentMass", "RT", "RawCoverage", "RawFragmentHypotheses", "RawMatchedFragments", "RawScore", "RemovedMasses", "ResidualNullScore", "ResidualScoreRatio", "Scan", "SlidingLadder", "StartPosition", "TagIndices", "TerminalLadder", "TheoreticalMass", "UniqueMasses", "UniqueScore", "proqvalue", "qvalue"})
         k.emplace(n, registry.registerName(n));
       return k;
     }();
     return keys.at(name);
+  }
+
+  /// the proteoform mass of the output: of a hit with a mass its own (TheoreticalMass: residues, fixed and variable modifications at their
+  /// masses, blind shifts as measured), else Mass (-1: none). Mass itself is the measured one the search compares.
+  OpenMS::DataValue reportedMass(const OpenMS::ProteinHit& hit)
+  {
+    const OpenMS::DataValue& mass = hit.getMetaValue(prsmKey("Mass"));
+    if ((double)mass <= 0 || ! hit.metaValueExists(prsmKey("TheoreticalMass"))) return mass;
+    const OpenMS::DataValue& theoretical = hit.getMetaValue(prsmKey("TheoreticalMass"));
+    return (double)theoretical > 0 ? theoretical : mass;
   }
 } // namespace
 
 namespace
 {
   /// where the candidate protein of a hit came from
-  String candidateSource(const OpenMS::ProteinHit& hit)
+  std::string candidateSource(const OpenMS::ProteinHit& hit)
   {
     if (hit.metaValueExists(prsmKey("PrecursorLadder"))) return "precursor ladder";
     if (hit.metaValueExists(prsmKey("TerminalLadder"))) return "terminal ladder";
@@ -271,9 +284,9 @@ namespace
   }
 
   /// 1 for a variable (searched) modification, 0 for a blind shift, 2 for a fixed one of the database entry (PEFF), per modification
-  OpenMS::String modVariable(const OpenMS::ProteinHit& hit)
+  std::string modVariable(const OpenMS::ProteinHit& hit)
   {
-    OpenMS::String out;
+    std::string out;
     if (! hit.metaValueExists(prsmKey("ModificationVariable"))) return out;
     for (int v : hit.getMetaValue(prsmKey("ModificationVariable")).toIntList())
     {
@@ -297,26 +310,52 @@ namespace
   }
 
   /// the raw-evidence columns: extension score, raw score, matched fragments, fragment hypotheses, coverage (-1 without a raw file)
-  OpenMS::String rawColumns(const OpenMS::ProteinHit& hit)
+  std::string rawColumns(const OpenMS::ProteinHit& hit)
   {
-    OpenMS::String out = "\t";
-    out += OpenMS::String(hit.metaValueExists(prsmKey("ExtensionScore")) ? (double)hit.getMetaValue(prsmKey("ExtensionScore")) : hit.getScore());
-    out += "\t" + OpenMS::String(hit.metaValueExists(prsmKey("RawScore")) ? (double)hit.getMetaValue(prsmKey("RawScore")) : -1.0);
-    out += "\t" + OpenMS::String(hit.metaValueExists(prsmKey("RawMatchedFragments")) ? (int)hit.getMetaValue(prsmKey("RawMatchedFragments")) : -1);
-    out += "\t" + OpenMS::String(hit.metaValueExists(prsmKey("RawFragmentHypotheses")) ? (int)hit.getMetaValue(prsmKey("RawFragmentHypotheses")) : -1);
-    out += "\t" + OpenMS::String(hit.metaValueExists(prsmKey("RawCoverage")) ? (double)hit.getMetaValue(prsmKey("RawCoverage")) : -1.0);
+    std::string out = "\t";
+    out += StringUtils::toStr(hit.metaValueExists(prsmKey("ExtensionScore")) ? (double)hit.getMetaValue(prsmKey("ExtensionScore")) : hit.getScore());
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("RawScore")) ? (double)hit.getMetaValue(prsmKey("RawScore")) : -1.0);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("RawMatchedFragments")) ? (int)hit.getMetaValue(prsmKey("RawMatchedFragments")) : -1);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("RawFragmentHypotheses")) ? (int)hit.getMetaValue(prsmKey("RawFragmentHypotheses")) : -1);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("RawCoverage")) ? (double)hit.getMetaValue(prsmKey("RawCoverage")) : -1.0);
     return out;
   }
 
-  /// the chimeric columns (FLASHTnT -chimeric_rounds): round, matched masses, removed masses, residual null score, score ratio
-  OpenMS::String chimericColumns(const OpenMS::ProteinHit& hit)
+  /// the combined-evidence columns of a proteoform (FLASHTnTAlgorithm::setCombinedCoverage_): its PrSMs combined, their coverage and its
+  /// chance (-1 without a raw file)
+  std::string combinedColumns(const OpenMS::ProteinHit& hit)
   {
-    OpenMS::String out = "\t";
-    out += OpenMS::String(hit.metaValueExists(prsmKey("ChimericRound")) ? (int)hit.getMetaValue(prsmKey("ChimericRound")) : 0);
-    out += "\t" + OpenMS::String(hit.metaValueExists(prsmKey("MatchedMassIndices")) ? (int)hit.getMetaValue(prsmKey("MatchedMassIndices")).toIntList().size() : -1);
-    out += "\t" + OpenMS::String(hit.metaValueExists(prsmKey("RemovedMasses")) ? (int)hit.getMetaValue(prsmKey("RemovedMasses")) : 0);
-    out += "\t" + OpenMS::String(hit.metaValueExists(prsmKey("ResidualNullScore")) ? (double)hit.getMetaValue(prsmKey("ResidualNullScore")) : -1.0);
-    out += "\t" + OpenMS::String(hit.metaValueExists(prsmKey("ResidualScoreRatio")) ? (double)hit.getMetaValue(prsmKey("ResidualScoreRatio")) : -1.0);
+    std::string out = "\t";
+    out += StringUtils::toStr(hit.metaValueExists(prsmKey("CombinedPrSMs")) ? (int)hit.getMetaValue(prsmKey("CombinedPrSMs")) : -1);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("CombinedCoverage")) ? (double)hit.getMetaValue(prsmKey("CombinedCoverage")) : -1.0);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("CombinedCoverageChance")) ? (double)hit.getMetaValue(prsmKey("CombinedCoverageChance")) : -1.0);
+    return out;
+  }
+
+  /// the chimeric columns (FLASHTnT -chimeric_rounds): round, matched masses, removed masses, residual null score, score ratio, and of
+  /// native mode the masses of a PrSM no better PrSM of its spectrum matched and their chance score (-1: the first PrSM, or not native)
+  std::string chimericColumns(const OpenMS::ProteinHit& hit)
+  {
+    std::string out = "\t";
+    out += StringUtils::toStr(hit.metaValueExists(prsmKey("ChimericRound")) ? (int)hit.getMetaValue(prsmKey("ChimericRound")) : 0);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("MatchedMassIndices")) ? (int)hit.getMetaValue(prsmKey("MatchedMassIndices")).toIntList().size() : -1);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("RemovedMasses")) ? (int)hit.getMetaValue(prsmKey("RemovedMasses")) : 0);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("ResidualNullScore")) ? (double)hit.getMetaValue(prsmKey("ResidualNullScore")) : -1.0);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("ResidualScoreRatio")) ? (double)hit.getMetaValue(prsmKey("ResidualScoreRatio")) : -1.0);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("UniqueMasses")) ? (int)hit.getMetaValue(prsmKey("UniqueMasses")) : -1);
+    out += "\t" + StringUtils::toStr(hit.metaValueExists(prsmKey("UniqueScore")) ? (double)hit.getMetaValue(prsmKey("UniqueScore")) : -1.0);
+    return out;
+  }
+
+  /// the target columns (FLASHTnT -target): TargetProtein (0: not given with -target; 1: given, and reported by the search; 2: given, and
+  /// characterized on request only) and DecoyMargin (the candidate score minus that of the best decoy candidate of its source in the
+  /// spectrum; empty: not measured)
+  std::string targetColumns(const OpenMS::ProteinHit& hit)
+  {
+    std::string out = "\t";
+    out += StringUtils::toStr(hit.metaValueExists(prsmKey("TargetProtein")) ? (int)hit.getMetaValue(prsmKey("TargetProtein")) : 0);
+    out += "\t";
+    if (hit.metaValueExists(prsmKey("DecoyMargin"))) out += StringUtils::number((double)hit.getMetaValue(prsmKey("DecoyMargin")), 2);
     return out;
   }
 } // namespace
@@ -326,29 +365,30 @@ void FLASHTnTFile::setGlobalFixedModifications(const FixedModifications& fixed_m
   global_fixed_mods = fixed_mods;
 }
 
-String FLASHTnTFile::getProFormaString(const ProteinHit& hit)
+std::string FLASHTnTFile::getProFormaString(const ProteinHit& hit)
 {
   const int start = hit.getMetaValue(prsmKey("StartPosition")), end = hit.getMetaValue(prsmKey("EndPosition"));
-  const String& sequence = hit.getSequence();
+  const std::string& sequence = hit.getSequence();
   if (start <= 0 || end <= 0 || end < start || end > (int)sequence.size()) return "";
   const int offset = start - 1, length = end - offset;
-  ProForma pf;
-  try
-  {
-    pf = ProForma(sequence.substr(offset, length));
-  }
-  catch (const Exception::ParseError&)
-  {
-    return ""; // a residue ProForma has no letter for
-  }
+  const std::string proteoform = sequence.substr(offset, length);
+  std::vector<FLASHHelperClasses::ProFormaModification> pf_mods; // the modifications written (ProForma::toString)
+  auto add = [&pf_mods](int s, int e, double mass, const std::string& tag) {
+    FLASHHelperClasses::ProFormaModification mod;
+    mod.start = s;
+    mod.end = e;
+    mod.mass = mass;
+    mod.tag = tag;
+    pf_mods.push_back(mod);
+  };
 
   struct Entry
   {
     int start, end;
     double mass;
-    String names;
+    std::string names;
     bool variable;
-    String fixed_accession; // a fixed modification of the database entry (ModificationVariable 2): its accession; else empty
+    std::string fixed_accession; // a fixed modification of the database entry (ModificationVariable 2): its accession; else empty
   };
   std::vector<Entry> entries;
   if (hit.metaValueExists(prsmKey("Modifications")))
@@ -356,16 +396,16 @@ String FLASHTnTFile::getProFormaString(const ProteinHit& hit)
     const std::vector<double> masses = hit.getMetaValue(prsmKey("Modifications"));
     const std::vector<int> starts = hit.getMetaValue(prsmKey("ModificationStarts"));
     const std::vector<int> ends = hit.getMetaValue(prsmKey("ModificationEnds"));
-    const std::vector<String> ids = hit.metaValueExists(prsmKey("ModificationIDs")) ? hit.getMetaValue(prsmKey("ModificationIDs")).toStringList() : std::vector<String>();
-    const std::vector<String> accs = hit.metaValueExists(prsmKey("ModificationACCs")) ? hit.getMetaValue(prsmKey("ModificationACCs")).toStringList() : std::vector<String>();
+    const std::vector<std::string> ids = hit.metaValueExists(prsmKey("ModificationIDs")) ? hit.getMetaValue(prsmKey("ModificationIDs")).toStringList() : std::vector<std::string>();
+    const std::vector<std::string> accs = hit.metaValueExists(prsmKey("ModificationACCs")) ? hit.getMetaValue(prsmKey("ModificationACCs")).toStringList() : std::vector<std::string>();
     const std::vector<int> variable = hit.metaValueExists(prsmKey("ModificationVariable")) ? (std::vector<int>)hit.getMetaValue(prsmKey("ModificationVariable")).toIntList() : std::vector<int>();
     for (Size i = 0; i < masses.size() && i < starts.size() && i < ends.size(); i++)
     {
       const int s = std::max(0, std::min(length - 1, std::min(starts[i], ends[i]) - offset));
       const int e = std::max(0, std::min(length - 1, std::max(starts[i], ends[i]) - offset));
       const bool fixed = i < variable.size() && variable[i] == 2;
-      entries.push_back({s, e, masses[i], i < ids.size() ? ids[i] : String(), i < variable.size() && variable[i] == 1,
-                         fixed ? (i < accs.size() && ! accs[i].empty() ? accs[i] : String("-")) : String()});
+      entries.push_back({s, e, masses[i], i < ids.size() ? ids[i] : std::string(), i < variable.size() && variable[i] == 1,
+                         fixed ? (i < accs.size() && ! accs[i].empty() ? accs[i] : std::string("-")) : std::string()});
     }
   }
   std::stable_sort(entries.begin(), entries.end(), [](const Entry& l, const Entry& r) { return l.start < r.start; });
@@ -397,30 +437,23 @@ String FLASHTnTFile::getProFormaString(const ProteinHit& hit)
     // ProteoformDatabase::proformaTag)
     if (! m.fixed_accession.empty())
     {
-      try
-      {
-        pf.addModification(m.start, m.end, m.mass, ProteoformDatabase::proformaTag(m.fixed_accession, m.mass));
-      }
-      catch (const Exception::InvalidValue&)
-      {
-        return "";
-      }
+      add(m.start, m.end, m.mass, ProteoformDatabase::proformaTag(m.fixed_accession, m.mass));
       continue;
     }
     // the names of a variable modification ("A," or "A+B,"; alternatives "A,B," leave the identity open)
-    std::vector<std::pair<String, double>> named;
-    String names = m.names;
-    while (names.hasSuffix(",")) names.pop_back();
-    if (m.variable && ! names.empty() && ! names.has(','))
+    std::vector<std::pair<std::string, double>> named;
+    std::string names = m.names;
+    while (StringUtils::hasSuffix(names, ",")) names.pop_back();
+    if (m.variable && ! names.empty() && ! StringUtils::has(names, ','))
     {
-      std::vector<String> parts;
-      names.split('+', parts);
+      std::vector<std::string> parts;
+      StringUtils::split(names, '+', parts);
       double sum = 0;
       for (const auto& part : parts)
       {
         try
         {
-          const double mass = ProForma::getTagMass(part, pf.getSequence()[m.start]);
+          const double mass = FLASHHelperClasses::getProFormaTagMass(part, proteoform[m.start]);
           named.emplace_back(part, mass);
           sum += mass;
         }
@@ -432,21 +465,25 @@ String FLASHTnTFile::getProFormaString(const ProteinHit& hit)
       }
       if (std::abs(sum - m.mass) > 0.05) named.clear();
     }
-    try
-    {
-      if (named.empty()) pf.addModification(m.start, m.end, m.mass);
-      for (const auto& [name, mass] : named) pf.addModification(m.start, m.end, mass, name);
-    }
-    catch (const Exception::InvalidValue&)
-    {
-      return "";
-    }
+    if (named.empty()) add(m.start, m.end, m.mass, "");
+    for (const auto& [name, mass] : named) add(m.start, m.end, mass, name);
   }
-  return global_fixed_mods.proformaPrefix() + pf.toString();
+  try
+  {
+    return global_fixed_mods.proformaPrefix() + ProForma::toString(FLASHHelperClasses::toPeptidoform(proteoform, pf_mods));
+  }
+  catch (const Exception::ParseError&)
+  {
+    return ""; // a residue ProForma has no letter for
+  }
+  catch (const Exception::InvalidValue&)
+  {
+    return ""; // ranges that overlap after merging
+  }
 }
 
 
-void OpenMS::FLASHTnTFile::writePrSMs(const std::vector<ProteinHit>& hits, std::fstream& fs, bool chimeric)
+void OpenMS::FLASHTnTFile::writePrSMs(const std::vector<ProteinHit>& hits, std::fstream& fs, bool chimeric, bool targets, const std::string& ion_types)
 {
   // the rows formatted in parallel, each into its own string, written in input order; an error is rethrown before anything is written, as
   // by the serial loop
@@ -461,7 +498,7 @@ void OpenMS::FLASHTnTFile::writePrSMs(const std::vector<ProteinHit>& hits, std::
     try
     {
     std::stringstream ss;
-    String tagindices = "", modmasses = "", modstarts = "", modends = "", modids = "", modaccs = "";
+    std::string tagindices = "", modmasses = "", modstarts = "", modends = "", modids = "", modaccs = "";
 
     int cntr = 0;
     std::vector<FLASHHelperClasses::Tag> tags;
@@ -477,8 +514,8 @@ void OpenMS::FLASHTnTFile::writePrSMs(const std::vector<ProteinHit>& hits, std::
     std::vector<double> mod_masses = hit.getMetaValue(prsmKey("Modifications"));
     std::vector<int> mod_starts = hit.getMetaValue(prsmKey("ModificationStarts"));
     std::vector<int> mod_ends = hit.getMetaValue(prsmKey("ModificationEnds"));
-    std::vector<String> mod_ids = hit.getMetaValue(prsmKey("ModificationIDs"));
-    std::vector<String> mod_accs = hit.getMetaValue(prsmKey("ModificationACCs"));
+    std::vector<std::string> mod_ids = hit.getMetaValue(prsmKey("ModificationIDs"));
+    std::vector<std::string> mod_accs = hit.getMetaValue(prsmKey("ModificationACCs"));
 
     for (size_t i = 0; i < mod_masses.size(); i++) // Fixed signed/unsigned comparison issue
     {
@@ -504,19 +541,20 @@ void OpenMS::FLASHTnTFile::writePrSMs(const std::vector<ProteinHit>& hits, std::
     const auto [start_in_seq, end_in_seq] = proteinSequenceRange(hit);
 
     // Use ProForma for sequence generation
-    String proformaStr = getProFormaString(hit);
+    std::string proformaStr = getProFormaString(hit);
     ss << hit.getMetaValue(prsmKey("Index")) << "\t" << hit.getMetaValue(prsmKey("Scan")) << "\t" << hit.getMetaValue(prsmKey("RT")) << "\t" << hit.getMetaValue(prsmKey("NumMass"))
-       << "\t" << hit.getAccession() << "\t" << hit.getMetaValue(prsmKey("Description")).toString() << "\t" << hit.getMetaValue(prsmKey("GivenMass"))  << "\t" << hit.getMetaValue(prsmKey("Mass")) << "\t" << ((int)hit.getMetaValue(prsmKey("ProteoformMassByFragmentMass")) > 0) << "\t" <<  hit.getSequence() << "\t"
-       << hit.getSequence().substr(start_in_seq, end_in_seq - start_in_seq) << "\t" << proformaStr << "\t" << hit.getMetaValue(prsmKey("MatchedAA")) << "\t"
+       << "\t" << hit.getAccession() << "\t" << hit.getMetaValue(prsmKey("Description")).toString() << "\t" << hit.getMetaValue(prsmKey("GivenMass"))  << "\t" << reportedMass(hit) << "\t" << ((int)hit.getMetaValue(prsmKey("ProteoformMassByFragmentMass")) > 0) << "\t" <<  hit.getSequence() << "\t"
+       << StringUtils::substr(hit.getSequence(), start_in_seq, end_in_seq - start_in_seq) << "\t" << proformaStr << "\t" << (hit.metaValueExists(prsmKey("ProteoformLevel")) ? hit.getMetaValue(prsmKey("ProteoformLevel")).toString() : std::string()) << "\t" << hit.getMetaValue(prsmKey("MatchedAA")) << "\t"
        << 100.0 * hit.getCoverage() << "\t" << start << "\t" << end << "\t" << cntr << "\t" << tagindices << "\t" << mod_masses.size() << "\t"
        << modmasses << "\t" << modids << "\t" << modaccs << "\t" << modstarts << "\t" << modends << "\t" << hit.getMetaValue(prsmKey("PrecursorScore"))  << "\t" << hit.getMetaValue(prsmKey("PrecursorSNR"))  << "\t" << hit.getScore() << "\t"
        << std::to_string((hit.metaValueExists(prsmKey("qvalue")) ? (double)hit.getMetaValue(prsmKey("qvalue")) : -1)) << "\t"
        << std::to_string((hit.metaValueExists(prsmKey("proqvalue")) ? (double)hit.getMetaValue(prsmKey("proqvalue")) : -1)) << "\t"
        << (hit.metaValueExists(prsmKey("ProteoformIndex")) ? (int)hit.getMetaValue(prsmKey("ProteoformIndex")) : -1) << "\t" << candidateSource(hit) << "\t"
-       << (hit.metaValueExists(prsmKey("FDRClass")) ? hit.getMetaValue(prsmKey("FDRClass")).toString() : String()) << "\t" << modVariable(hit) << "\t"
+       << (hit.metaValueExists(prsmKey("FDRClass")) ? hit.getMetaValue(prsmKey("FDRClass")).toString() : std::string()) << "\t" << modVariable(hit) << "\t"
        << (hit.metaValueExists(prsmKey("DecoyPrecursor")) ? (double)hit.getMetaValue(prsmKey("DecoyPrecursor")) : 0.0) << "\t"
        << std::to_string(hit.metaValueExists(prsmKey("ProteinQvalue")) ? (double)hit.getMetaValue(prsmKey("ProteinQvalue")) : -1) << rawColumns(hit)
-       << (chimeric ? chimericColumns(hit) : String()) << "\n";
+       << (chimeric ? chimericColumns(hit) : std::string()) << (targets ? targetColumns(hit) : std::string())
+       << (ion_types.empty() ? std::string() : "\t" + ion_types) << "\n";
     rows[h] = ss.str();
     }
     catch (...)
@@ -531,7 +569,8 @@ void OpenMS::FLASHTnTFile::writePrSMs(const std::vector<ProteinHit>& hits, std::
   for (const auto& row : rows) fs << row;
 }
 
-void OpenMS::FLASHTnTFile::writeProteoforms(const std::vector<ProteinHit>& hits, std::fstream& fs, double pro_fdr, bool chimeric)
+void OpenMS::FLASHTnTFile::writeProteoforms(const std::vector<ProteinHit>& hits, std::fstream& fs, double pro_fdr, bool chimeric, bool targets,
+                                            const std::string& ion_types)
 {
   std::stringstream ss;
   int pro_index = 0;
@@ -540,7 +579,7 @@ void OpenMS::FLASHTnTFile::writeProteoforms(const std::vector<ProteinHit>& hits,
     if (! hit.metaValueExists("Index")) continue;
     if ((int)hit.getMetaValue("Representative") == 0) continue;
     if (hit.metaValueExists("proqvalue") && (double)hit.getMetaValue("proqvalue") > pro_fdr) continue;
-    String prsmindices = "", tagindices = "", modmasses = "", modstarts = "", modends = "", modids = "", modaccs = "";
+    std::string prsmindices = "", tagindices = "", modmasses = "", modstarts = "", modends = "", modids = "", modaccs = "";
 
     int cntr = 0;
     //std::vector<FLASHHelperClasses::Tag> tags;
@@ -556,8 +595,8 @@ void OpenMS::FLASHTnTFile::writeProteoforms(const std::vector<ProteinHit>& hits,
     std::vector<double> mod_masses = hit.getMetaValue("Modifications");
     std::vector<int> mod_starts = hit.getMetaValue("ModificationStarts");
     std::vector<int> mod_ends = hit.getMetaValue("ModificationEnds");
-    std::vector<String> mod_ids = hit.getMetaValue("ModificationIDs");
-    std::vector<String> mod_accs = hit.getMetaValue("ModificationACCs");
+    std::vector<std::string> mod_ids = hit.getMetaValue("ModificationIDs");
+    std::vector<std::string> mod_accs = hit.getMetaValue("ModificationACCs");
 
     for (size_t i = 0; i < mod_masses.size(); i++) // Fixed signed/unsigned comparison issue
     {
@@ -591,19 +630,20 @@ void OpenMS::FLASHTnTFile::writeProteoforms(const std::vector<ProteinHit>& hits,
     const auto [start_in_seq, end_in_seq] = proteinSequenceRange(hit);
 
     // Use ProForma to generate ProForma string
-    String proformaStr = getProFormaString(hit);
+    std::string proformaStr = getProFormaString(hit);
 
     const int this_index = pro_index++;
     ss << (hit.metaValueExists("ProteoformIndex") ? (int)hit.getMetaValue("ProteoformIndex") : this_index) << "\t" << prsmindices << "\t" << hit.getMetaValue("Scan") << "\t" << hit.getMetaValue("RT") << "\t" << hit.getMetaValue("NumMass")
-       << "\t" << hit.getAccession() << "\t" << hit.getDescription() << "\t" << hit.getMetaValue("GivenMass") << "\t" << hit.getMetaValue("Mass") << "\t" << ((int)hit.getMetaValue("ProteoformMassByFragmentMass") > 0) << "\t" << hit.getSequence() << "\t"
-       << hit.getSequence().substr(start_in_seq, end_in_seq - start_in_seq) << "\t" << proformaStr << "\t" << hit.getMetaValue("MatchedAA") << "\t"
+       << "\t" << hit.getAccession() << "\t" << hit.getDescription() << "\t" << hit.getMetaValue("GivenMass") << "\t" << reportedMass(hit) << "\t" << ((int)hit.getMetaValue("ProteoformMassByFragmentMass") > 0) << "\t" << hit.getSequence() << "\t"
+       << StringUtils::substr(hit.getSequence(), start_in_seq, end_in_seq - start_in_seq) << "\t" << proformaStr << "\t" << (hit.metaValueExists("ProteoformLevel") ? hit.getMetaValue("ProteoformLevel").toString() : std::string()) << "\t" << hit.getMetaValue("MatchedAA") << "\t"
        << 100.0 * hit.getCoverage() << "\t" << start << "\t" << end << "\t" << cntr << "\t" << tagindices << "\t" << mod_masses.size() << "\t"
        << modmasses << "\t" << modids << "\t" << modaccs << "\t" << modstarts << "\t" << modends << "\t" << hit.getMetaValue("PrecursorScore") << "\t" << hit.getMetaValue("PrecursorSNR") << "\t" << hit.getScore() << "\t"
        << std::to_string((hit.metaValueExists("proqvalue") ? (double)hit.getMetaValue("proqvalue") : -1)) << "\t" << candidateSource(hit) << "\t"
        << (hit.metaValueExists("ProteoformFDRClass") ? hit.getMetaValue("ProteoformFDRClass").toString()
-          : hit.metaValueExists("FDRClass") ? hit.getMetaValue("FDRClass").toString() : String()) << "\t" << modVariable(hit) << "\t"
+          : hit.metaValueExists("FDRClass") ? hit.getMetaValue("FDRClass").toString() : std::string()) << "\t" << modVariable(hit) << "\t"
        << std::to_string(hit.metaValueExists("ProteinQvalue") ? (double)hit.getMetaValue("ProteinQvalue") : -1) << rawColumns(hit)
-       << (chimeric ? chimericColumns(hit) : String()) << "\n";
+       << (chimeric ? chimericColumns(hit) : std::string()) << combinedColumns(hit) << (targets ? targetColumns(hit) : std::string())
+       << (ion_types.empty() ? std::string() : "\t" + ion_types) << "\n";
   }
   fs << ss.str();
 }

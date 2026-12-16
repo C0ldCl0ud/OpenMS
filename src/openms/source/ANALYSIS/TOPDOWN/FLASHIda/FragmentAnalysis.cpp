@@ -61,7 +61,7 @@ namespace
 {
   /// Get ion type mass shift for N-terminal (prefix) ions
   /// Uses Residue class methods for consistency with FLASHTnT
-  inline double getPrefixIonShift(const String& ion_type)
+  inline double getPrefixIonShift(const std::string& ion_type)
   {
     if (ion_type == "b") return Residue::getInternalToBIon().getMonoWeight();
     if (ion_type == "a") return Residue::getInternalToAIon().getMonoWeight();
@@ -71,7 +71,7 @@ namespace
 
   /// Get ion type mass shift for C-terminal (suffix) ions
   /// Uses Residue class methods for consistency with FLASHTnT
-  inline double getSuffixIonShift(const String& ion_type)
+  inline double getSuffixIonShift(const std::string& ion_type)
   {
     if (ion_type == "y") return Residue::getInternalToYIon().getMonoWeight();
     if (ion_type == "x") return Residue::getInternalToXIon().getMonoWeight();
@@ -93,9 +93,9 @@ namespace
 } // anonymous namespace
 
 
-  std::vector<std::string> FragmentAnalysis::getIonTypesForFragmentationMethod(const String& method)
+  std::vector<std::string> FragmentAnalysis::getIonTypesForFragmentationMethod(const std::string& method)
   {
-    String lower_method = method;
+    std::string lower_method = method;
     std::transform(lower_method.begin(), lower_method.end(), lower_method.begin(), ::tolower);
 
     if (lower_method == "hcd") return {"b", "y"};
@@ -142,7 +142,7 @@ namespace
   /// @param ion_types vector of ion type strings (e.g., {"a", "b", "c", "x", "y", "z"})
   /// @param fragment_masses_map output: map from ion type char to vector of masses
   void FragmentAnalysis::computePTMAdjustedFragmentMasses(
-      const String& sequence,
+      const std::string& sequence,
       const std::vector<PTMSite>& ptm_sites,
       const std::vector<std::string>& ion_types,
       std::map<char, std::vector<double>>& fragment_masses_map,
@@ -151,7 +151,7 @@ namespace
     fragment_masses_map.clear();
 
     // Clean sequence (replace I with L for mass calculation)
-    String clean_seq = sequence;
+    std::string clean_seq = sequence;
     std::replace(clean_seq.begin(), clean_seq.end(), 'I', 'L');
     int seq_len = static_cast<int>(clean_seq.size());
 
@@ -315,11 +315,11 @@ namespace
     return output_idx;
   }
 
-  int FragmentAnalysis::runTagBasedFragmentMatching_(const String& protein_sequence,
+  int FragmentAnalysis::runTagBasedFragmentMatching_(const std::string& protein_sequence,
                                                      std::vector<TagBasedFragmentMatch>& matches,
                                                      DeconvolvedSpectrum& stored_ms2,
                                                      ProteoformMatch& result,
-                                                     const String& fragmentation_method,
+                                                     const std::string& fragmentation_method,
                                                      double tolerance_ppm)
   {
     matches.clear();
@@ -354,7 +354,7 @@ namespace
     }
 
     // 3. Create ProteinHit with proper metadata for matching
-    String clean_seq = protein_sequence;
+    std::string clean_seq = protein_sequence;
     std::replace(clean_seq.begin(), clean_seq.end(), 'I', 'L');
 
     ProteinHit hit(0.0, 0, "input_protein", protein_sequence);
@@ -366,9 +366,9 @@ namespace
     std::set<int> tag_indices_set;
     for (Size i = 0; i < tags.size(); ++i)
     {
-      String tag_seq = tags[i].getUppercaseSequence();
+      std::string tag_seq = tags[i].getUppercaseSequence();
       Size pos = clean_seq.find(tag_seq);
-      if (pos != String::npos)
+      if (pos != std::string::npos)
       {
         tag_positions.push_back(static_cast<int>(pos));
         tag_indices_set.insert(static_cast<int>(i));
@@ -390,9 +390,9 @@ namespace
     std::set<int> n_flanking_masses_set, c_flanking_masses_set;
     for (Size i = 0; i < tags.size(); ++i)
     {
-      String tag_seq = tags[i].getUppercaseSequence();
+      std::string tag_seq = tags[i].getUppercaseSequence();
       Size pos = clean_seq.find(tag_seq);
-      if (pos != String::npos)
+      if (pos != std::string::npos)
       {
         double n_mass = 0;
         for (Size j = 0; j < pos; ++j)
@@ -462,7 +462,10 @@ namespace
     // 7. Run FLASHExtender for path-based validation
     FLASHExtenderAlgorithm extender;
     extender.setParameters(FragmentAnalysis::buildExtenderParam(config_, ion_types_str, max_mod_mass));
-    extender.run(hits, dspec, spec_vec, vec_pro, rev_vec_pro, tags, ppm_tolerance, false);
+    // the masses in the iteration order of the sets above (FLASHExtenderAlgorithm::run)
+    const std::vector<std::vector<int>> vec_ordered = {std::vector<int>(vec_pro[0].begin(), vec_pro[0].end())},
+                                        rev_vec_ordered = {std::vector<int>(rev_vec_pro[0].begin(), rev_vec_pro[0].end())};
+    extender.run(hits, dspec, spec_vec, vec_ordered, rev_vec_ordered, tags, ppm_tolerance, false);
 
     std::vector<ProteinHit> proteoform_hits;
     extender.fillProteoforms(proteoform_hits);
@@ -483,7 +486,7 @@ namespace
   // A PrSM on @p protein_sequence (FLASHExtender's, or FLASHTnT's whose positions are the same 1-based inclusive ones)
   // as a ProteoformMatch, and every deconvolved mass of @p stored_ms2 re-matched on that proteoform. Lifted out of
   // runTagBasedFragmentMatching_ as it was (ADR-0061 push 4c); it sets all of @p result but score, tag_count and matched_protein.
-  int FragmentAnalysis::matchFromPrSM(const ProteinHit& best_hit, const String& protein_sequence,
+  int FragmentAnalysis::matchFromPrSM(const ProteinHit& best_hit, const std::string& protein_sequence,
                                       const DeconvolvedSpectrum& stored_ms2, const std::vector<std::string>& ion_types_str,
                                       double ppm_tolerance, ProteoformMatch& result,
                                       std::vector<TagBasedFragmentMatch>& matches, const FixedModifications& fixed_mods,
@@ -561,12 +564,12 @@ namespace
     }
 
     // 9. Handle truncation: use truncated sequence if FLASHExtender detected it
-    String matching_sequence = protein_sequence;
+    std::string matching_sequence = protein_sequence;
 
     if (start_pos >= 0 && end_pos > start_pos)
     {
       // Use truncated sequence for fragment matching
-      matching_sequence = protein_sequence.substr(start_pos, end_pos - start_pos);
+      matching_sequence = StringUtils::substr(protein_sequence, start_pos, end_pos - start_pos);
 
       // Adjust PTM positions to be relative to truncated sequence
       for (auto& site : local_ptm_sites)
@@ -685,11 +688,11 @@ namespace
 
   // Refine's MS2 match (ADR-0049): the sibling of runTagBasedFragmentMatching_, chosen by identification.method. Nothing
   // here reaches into FLASHTnT; the ladder's residue arithmetic is computePTMAdjustedFragmentMasses (via Refine::ladder).
-  int FragmentAnalysis::runRefineMatching_(const String& protein_sequence,
+  int FragmentAnalysis::runRefineMatching_(const std::string& protein_sequence,
                                            std::vector<TagBasedFragmentMatch>& matches,
                                            DeconvolvedSpectrum& stored_ms2,
                                            ProteoformMatch& result,
-                                           const String& fragmentation_method,
+                                           const std::string& fragmentation_method,
                                            double tolerance_ppm)
   {
     matches.clear();
@@ -825,7 +828,7 @@ namespace
   // The searched MS2's match step (ADR-0061 push 4c): the proteome search already chose the PrSM, so nothing here tags.
   int FragmentAnalysis::matchSearched_(const SearchedPrSM& searched, bool refine, std::vector<TagBasedFragmentMatch>& matches,
                                        DeconvolvedSpectrum& stored_ms2, ProteoformMatch& result,
-                                       const String& fragmentation_method, double tolerance_ppm)
+                                       const std::string& fragmentation_method, double tolerance_ppm)
   {
     matches.clear();
     // tag_count's vocabulary: -1 = no tagger ran; on a searched MS2 the search's tagger ran, under either method, so it is
@@ -898,7 +901,7 @@ namespace
     return n;
   }
 
-  int FragmentAnalysis::getTopFragmentMatches(const String& protein_sequence,
+  int FragmentAnalysis::getTopFragmentMatches(const std::string& protein_sequence,
                                               int n,
                                               double* masses,
                                               double* qscores,
@@ -909,7 +912,7 @@ namespace
                                               int* fragment_indices,
                                               DeconvolvedSpectrum& stored_ms2,
                                               ProteoformMatch& result,
-                                              const String& fragmentation_method,
+                                              const std::string& fragmentation_method,
                                               double tolerance_ppm,
                                               FragmentScores* frag_scores,
                                               const SearchedPrSM* searched)
@@ -948,7 +951,7 @@ namespace
     return output_idx;
   }
 
-  int FragmentAnalysis::getAmbiguityEnclosingIons(const String& protein_sequence,
+  int FragmentAnalysis::getAmbiguityEnclosingIons(const std::string& protein_sequence,
                                                   int n,
                                                   double* masses,
                                                   double* qscores,
@@ -959,7 +962,7 @@ namespace
                                                   int* fragment_indices,
                                                   DeconvolvedSpectrum& stored_ms2,
                                                   ProteoformMatch& result,
-                                                  const String& fragmentation_method,
+                                                  const std::string& fragmentation_method,
                                                   double tolerance_ppm,
                                                   FragmentScores* frag_scores,
                                                   const SearchedPrSM* searched)
@@ -1182,7 +1185,7 @@ namespace
   }
 
   int FragmentAnalysis::getTerminalFragmentIons(
-      const String& protein_sequence,
+      const std::string& protein_sequence,
       int n,
       double* masses,
       double* qscores,
@@ -1193,7 +1196,7 @@ namespace
       int* fragment_indices,
       DeconvolvedSpectrum& stored_ms2,
       ProteoformMatch& result,
-      const String& fragmentation_method,
+      const std::string& fragmentation_method,
       double tolerance_ppm,
       FragmentScores* frag_scores,
       const SearchedPrSM* searched)

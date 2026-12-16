@@ -11,11 +11,11 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHHugePages.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHQuantAlgorithm.h>
 #include <OpenMS/APPLICATIONS/TOPPBase.h>
+#include <OpenMS/DATASTRUCTURES/ListUtils.h>
 #include <OpenMS/FORMAT/FLASHDeconvFeatureFile.h>
 #include <OpenMS/FORMAT/FLASHDeconvSpectrumFile.h>
 #include <OpenMS/FORMAT/FileTypes.h>
 #include <OpenMS/FORMAT/MzMLFile.h>
-#include <QFileInfo>
 #include <limits>
 #if defined(__GLIBC__)
   #include <malloc.h>
@@ -61,7 +61,6 @@ public:
   TOPPFLASHDeconv():
       TOPPBase("FLASHDeconv",
                "Ultra-fast high-quality deconvolution enables online processing of top-down MS data",
-               true,
                {Citation {"Jeong K, Kim J, Gaikwad M et al.", "FLASHDeconv: Ultrafast, High-Quality Feature Deconvolution for Top-Down Proteomics",
                           "Cell Syst 2020 Feb 26;10(2):213-218.e6", "10.1016/j.cels.2020.01.003"}})
   {
@@ -72,62 +71,74 @@ protected:
   // it gets automatically called on tool execution
   void registerOptionsAndFlags_() override
   {
-    registerInputFile_("in", "<file>", "", "Input file in mzML format. ");
-    setValidFormats_("in", ListUtils::create<String>("mzML"));
+    registerInputFile_("in", "<file>", "",
+                       "Input file: mzML (profile or centroid), or a Thermo .raw file (recognised by its extension; read with Thermo's peak "
+                       "picking, so centroided, as ThermoRawFileParser converts it by default; needs OpenMS built with WITH_THERMO_RAW and the "
+                       ".NET 8 runtime). "
+                       "A Bruker timsTOF .d directory, or a zipped one (.d.zip), is recognised by its name and read with OpenMS's timsTOF reader (DDA-PASEF or DIA-PASEF): the spectra are summed over the ion mobility scans and centroided, the spectra are numbered by retention time (scan=1, 2, ...), and the ion mobility values are not kept (needs OpenMS built with WITH_OPENTIMS, the default).");
+    setValidFormats_("in", ListUtils::create<std::string>("mzML,raw,d"));
+
+    registerStringOption_("raw_spectra", "<choice>", "centroid",
+                          "Spectra taken from a Thermo .raw input (-in):\n"
+                          "- centroid: every scan with Thermo's peak picking, as ThermoRawFileParser and FileConverter convert a .raw file by default.\n"
+                          "- profile: every scan as acquired, i.e. profile where the instrument recorded profile and centroided where it centroided; "
+                          "profile spectra are deconvolved as profile mzML spectra are.\n"
+                          "Recognised by the .raw extension; mzML and Bruker .d inputs ignore the option. The default gives the same results as before.", false);
+    setValidStrings_("raw_spectra", {"centroid", "profile"});
 
     registerOutputFile_("out", "<file>", "", "Default output tsv file containing deconvolved features");
-    setValidFormats_("out", ListUtils::create<String>("tsv"));
+    setValidFormats_("out", ListUtils::create<std::string>("tsv"));
 
     registerOutputFile_(
       "out_spec1", "<file>", "",
       "Output tsv file for deconvolved MS1 spectra. Use -out_spec2, ..., -out_spec4 for MS2, ..., MS4 spectra.", false);
-    setValidFormats_("out_spec1", ListUtils::create<String>("tsv"));
+    setValidFormats_("out_spec1", ListUtils::create<std::string>("tsv"));
 
     registerOutputFile_("out_spec2", "<file>", "", "Output TSV files for deconvolved MS2 spectra.", false, true);
-    setValidFormats_("out_spec2", ListUtils::create<String>("tsv"));
+    setValidFormats_("out_spec2", ListUtils::create<std::string>("tsv"));
 
     registerOutputFile_("out_spec3", "<file>", "", "Output TSV files for deconvolved MS3 spectra.", false, true);
-    setValidFormats_("out_spec3", ListUtils::create<String>("tsv"));
+    setValidFormats_("out_spec3", ListUtils::create<std::string>("tsv"));
 
     registerOutputFile_("out_spec4", "<file>", "", "Output TSV files for deconvolved MS4 spectra.", false, true);
-    setValidFormats_("out_spec4", ListUtils::create<String>("tsv"));
+    setValidFormats_("out_spec4", ListUtils::create<std::string>("tsv"));
 
     registerOutputFile_("out_mzml", "<file>", "", "Output mzML file containing deconvolved spectra (for all MS levels).", false);
-    setValidFormats_("out_mzml", ListUtils::create<String>("mzML"));
+    setValidFormats_("out_mzml", ListUtils::create<std::string>("mzML"));
 
     registerOutputFile_("out_quant", "<file>", "", "Output tsv file with isobaric quantification results for MS2 spectra.", false);
-    setValidFormats_("out_quant", ListUtils::create<String>("tsv"));
+    setValidFormats_("out_quant", ListUtils::create<std::string>("tsv"));
 
     registerOutputFile_("out_annotated_mzml", "<file>", "",
                         "Output annotated mzML file: the input spectra that have deconvolved masses (all their peaks), each with the meta value "
                         "DeconvMassPeakIndices listing its masses as monoisotopic mass:indices of its peaks (in the m/z-sorted spectrum), separated by ';'.",
                         false);
-    setValidFormats_("out_annotated_mzml", ListUtils::create<String>("mzML"));
+    setValidFormats_("out_annotated_mzml", ListUtils::create<std::string>("mzML"));
 
     registerOutputFile_(
       "out_msalign1", "<file>", "",
       "Output msalign (TopFD and ProMex compatible) file for MS1 deconvolved spectra. Ensure filename ends with ms1.msalign for TopPIC GUI compatibility (e.g., result_ms1.msalign; refer to TopPIC input formats).",
       false);
-    setValidFormats_("out_msalign1", ListUtils::create<String>("msalign"), false);
+    setValidFormats_("out_msalign1", ListUtils::create<std::string>("msalign"), false);
 
     registerOutputFile_("out_msalign2", "<file>", "",
                         "Output msalign (TopFD and ProMex compatible) file for MS2 deconvolved spectra. Ensure filename ends with ms2.msalign for TopPIC GUI compatibility (e.g., result_ms2.msalign; refer to TopPIC input formats). "
                         "TopPIC (1.8 to 2.1) reads it as TopFD's: run TopPIC with -D (--disable-post-match), since FLASHDeconv writes no TopFD SQLite database, "
                         "and give -out_feature2 as <name>_ms2.feature next to <name>_ms2.msalign (or run TopPIC with -x).",
                         false, true);
-    setValidFormats_("out_msalign2", ListUtils::create<String>("msalign"), false);
+    setValidFormats_("out_msalign2", ListUtils::create<std::string>("msalign"), false);
 
     registerOutputFile_("out_feature1", "<file>", "",
                         "Output feature file (TopFD compatible) for MS1 spectra. It is needed for TopPIC feature intensity output (refer to TopPIC input formats).",
                         false);
 
-    setValidFormats_("out_feature1", ListUtils::create<String>("feature"), false);
+    setValidFormats_("out_feature1", ListUtils::create<std::string>("feature"), false);
 
     registerOutputFile_("out_feature2", "<file>", "",
                         "Output feature file (TopFD compatible) for MS2 spectra. It is needed for TopPIC feature intensity output (refer to TopPIC input formats).",
                         false, true);
 
-    setValidFormats_("out_feature2", ListUtils::create<String>("feature"), false);
+    setValidFormats_("out_feature2", ListUtils::create<std::string>("feature"), false);
 
     registerFlag_("keep_empty_out", "Retain empty output files (e.g., *.tsv files with no features).");
 
@@ -170,7 +181,7 @@ protected:
     registerSubsection_("iq", "Isobaric quantification parameters");
   }
 
-  Param getSubsectionDefaults_(const String& prefix) const override
+  Param getSubsectionDefaults_(const std::string& prefix) const override
   {
     if (prefix == "FD")
     {
@@ -206,8 +217,8 @@ protected:
     // parsing parameters
     //-------------------------------------------------------------
 
-    String in_file = getStringOption_("in");
-    String out_file = getStringOption_("out");
+    std::string in_file = getStringOption_("in");
+    std::string out_file = getStringOption_("out");
     // String in_train_file {};
     bool keep_empty_out = getFlag_("keep_empty_out");
     auto out_spec_file
@@ -216,9 +227,9 @@ protected:
     auto out_topfd_file = StringList {getStringOption_("out_msalign1"), getStringOption_("out_msalign2")};
     auto out_topfd_feature_file = StringList {getStringOption_("out_feature1"), getStringOption_("out_feature2")};
 
-    String out_mzml_file = getStringOption_("out_mzml");
-    String out_anno_mzml_file = getStringOption_("out_annotated_mzml");
-    String out_quant_file = getStringOption_("out_quant");
+    std::string out_mzml_file = getStringOption_("out_mzml");
+    std::string out_anno_mzml_file = getStringOption_("out_annotated_mzml");
+    std::string out_quant_file = getStringOption_("out_quant");
 
     bool write_detail = getFlag_("write_detail");
     const bool quant = getFlag_("quant");
@@ -236,7 +247,8 @@ protected:
     Param tmp_fd_param = getParam_().copy("FD:", true);
     Param fd_param;
     fd_param.insert("", tmp_fd_param);
-    bool report_decoy = tmp_fd_param.getValue("report_FDR") != "false";
+    // precursor_FDR makes the decoy masses (its decoy precursors) and turns report_FDR on
+    bool report_decoy = tmp_fd_param.getValue("report_FDR") != "false" || tmp_fd_param.getValue("precursor_FDR") == "true";
 
     tmp_fd_param = getParam_().copy("SD:", false);
     fd_param.insert("", tmp_fd_param);
@@ -276,9 +288,7 @@ protected:
       opt.setMSLevels(ms_levels);
     }
 
-    mzml.setLogType(log_type_);
-    mzml.setOptions(opt);
-    mzml.load(in_file, map);
+    FLASHHelperClasses::loadExperiment(in_file, map, opt, log_type_, getStringOption_("raw_spectra") == "profile");
 
     std::vector<DeconvolvedSpectrum> deconvolved_spectra;
     std::vector<FLASHHelperClasses::MassFeature> deconvolved_features;

@@ -9,6 +9,8 @@
 #pragma once
 
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHDeconvAlgorithm.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHGappedTaggerAlgorithm.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/MassLadderAlgorithm.h>
 #include <OpenMS/CHEMISTRY/Residue.h>
 #include <OpenMS/CHEMISTRY/ResidueDB.h>
 #include <OpenMS/DATASTRUCTURES/DefaultParamHandler.h>
@@ -23,10 +25,14 @@
 namespace OpenMS
 {
 /**
-@brief De novo sequence tag finding and database matching algorithm for Top Down proteomics. The sequence tags are
- generated on deconvolved spectrum (DeconvolvedSpectrum instance) quickly in the descending order of
+@brief FLASHTagger: candidate generation for Top Down proteomics, the one entry point for every candidate source of FLASHTnT.
+ Sequence tags are generated on a deconvolved spectrum (DeconvolvedSpectrum instance) quickly in the descending order of
  scores. The typical length of a tag ranges from 3 to 5 (user specified) and the tags are used to
  filter out protein candidates from the input fasta entries.
+ The other candidate sources are owned here as well: mass ladders (terminal, precursor-anchored and sliding ladders,
+ MassLadderAlgorithm; getMassLadders, and getReverseMassLadders for the reversed-sequence decoys of the sliding ladders) and gapped
+ tags (FLASHGappedTaggerAlgorithm; getGappedTagger). They are database indexes, built once per search and searched per spectrum; they
+ are created on first use, so an instance that only tags spectra (run, fillTags) carries none of them, and a copy carries none.
 @ingroup Topdown
 */
 
@@ -39,14 +45,28 @@ public:
   /// destructor
   ~FLASHTaggerAlgorithm() override = default;
 
-  /// copy constructor
+  /// copy constructor: the parameters only; the candidate-source indexes (mass ladders, gapped tags) are not copied
   FLASHTaggerAlgorithm(const FLASHTaggerAlgorithm&);
 
   /// move constructor
   FLASHTaggerAlgorithm(FLASHTaggerAlgorithm&& other) = default;
 
-  /// assignment operator
+  /// assignment operator: the parameters only (as the copy constructor); the candidate-source indexes are left as they are
   FLASHTaggerAlgorithm& operator=(const FLASHTaggerAlgorithm& other);
+
+  /// the mass ladders (terminal, precursor-anchored and sliding ladders) of this search; created empty on first use, indexed by its
+  /// buildIndex and searched with its search functions
+  MassLadderAlgorithm& getMassLadders();
+
+  /// the sliding ladders of the reversed target sequences, the decoys of the sliding-ladder source of native mode (native_ladder_decoys
+  /// reverse); nullptr until createReverseMassLadders
+  MassLadderAlgorithm* getReverseMassLadders();
+
+  /// create (or recreate, empty) the sliding ladders of the reversed target sequences; returned for their buildIndex
+  MassLadderAlgorithm& createReverseMassLadders();
+
+  /// the gapped tags of this search; created with its default parameters on first use, set up by its setParameters and buildIndex
+  FLASHGappedTaggerAlgorithm& getGappedTagger();
 
   /**
     @brief Generate the tags from the input deconvolved spectrum with given ppm tolerance
@@ -111,9 +131,24 @@ public:
    * residue sum. A database entry with fixed modifications (ProteoformDatabase) passes the mass of its residues without them, so that
    * fixed masses no match touches do not raise its score over the same entry without them.
    * @param best_count if not nullptr: the match count of the best shift (0 if none)
+   * @param window the tolerance window of a mass m at a shift from a tag of flanking mass f (x = m + shift): 0, tol x (max(m, x) + f),
+   * the errors of m and f added; 1, tol x max(m, x); 2, tol x max(|m - f|, 1000 Da), the error of a mass difference under a common
+   * calibration error. The chance of a match (lambda) uses the same window.
    */
   static double scoreShifts(const std::vector<double>& masses, const std::vector<double>& residue_sums, const double* shifts,
-                            const double* flanks, Size count, double tol_ppm, double density_mass = 0, int* best_count = nullptr);
+                            const double* flanks, Size count, double tol_ppm, double density_mass = 0, int* best_count = nullptr, int window = 0);
+
+  /**
+   * @brief The score of one side as the mass ladders score an anchor (candidate_score unified): for each shift and each ion type of the
+   * side taken as the series of the tag, the ladder positions (residue sums) matched by a mass of any ion type of the side are counted,
+   * each position once, and compared with Poisson(lambda), lambda = positions in reach of the masses / their residue-sum span x the
+   * tolerance widths of the masses of the side's ion types in reach. The best -log10 P minus log10 of the shifts times the ion types.
+   * @param side_offsets per ion type of the side: fragment mass minus residue sum
+   * Other parameters as scoreShifts.
+   */
+  static double scoreShiftsUnified(const std::vector<double>& masses, const std::vector<double>& residue_sums, const double* shifts,
+                                   const double* flanks, Size count, double tol_ppm, const std::vector<double>& side_offsets,
+                                   double density_mass = 0, int* best_count = nullptr);
 
   /**
    * @brief scoreShifts with the residue sum at or above a mass looked up in @p sum_index (indexResidueSums of @p residue_sums) instead of
@@ -121,7 +156,7 @@ public:
    */
   static double scoreShifts(const std::vector<double>& masses, const std::vector<double>& residue_sums, const std::vector<std::uint32_t>& sum_index,
                             const double* shifts, const double* flanks, Size count, double tol_ppm, double density_mass = 0,
-                            int* best_count = nullptr);
+                            int* best_count = nullptr, int window = 0);
 
   /// the index of scoreShifts: per 64 Da from 0, the number of residue sums below; empty unless the sums are sorted, from 0 or above
   static void indexResidueSums(const std::vector<double>& residue_sums, std::vector<std::uint32_t>& sum_index);
@@ -149,7 +184,7 @@ public:
   static void fillMatchedPositionsAndFlankingMassDiffs(std::vector<int>& positions,
                                                       std::vector<double>& masses,
                                                       double flanking_mass_tol,
-                                                      const String& seq,
+                                                      const std::string& seq,
                                                       const FLASHHelperClasses::Tag& tag,
                                                       const std::vector<std::pair<int, double>>* fixed = nullptr, const FixedModifications& fixed_mods = FixedModifications::none());
 
@@ -186,6 +221,8 @@ private:
   void updateEdgeMasses_();
   Size getVertex_(int index, int path_score, int level, int iso_level, int gap_level) const;
   int getIndex_(Size vertex) const;
+  /// tag length (level) of a vertex; a residue or gap edge goes from level l + 1 to level l, a sink edge stays at one level
+  int getLevel_(Size vertex) const;
 
   static void getScoreAndMatchCount_(const std::vector<int>& spec_vec,
                               const std::unordered_set<int>& pro_vec,
@@ -195,20 +232,20 @@ private:
 
 
   void updateTagSet_(std::set<FLASHHelperClasses::Tag>& tag_set,
-                     std::map<String, std::vector<FLASHHelperClasses::Tag>>& seq_tag,
+                     std::map<std::string, std::vector<FLASHHelperClasses::Tag>>& seq_tag,
                      const std::vector<Size>& path,
                      const std::vector<double>& mzs,
                      const std::vector<int>& scores,
                      int scan,
                      double ppm, int mode);
 
-  static Size find_with_X_(const std::string_view& A, const String& B, Size pos = 0);
+  static Size find_with_X_(const std::string_view& A, const std::string& B, Size pos = 0);
 
   std::set<const Residue*> aas_ = ResidueDB::getInstance()->getResidues("Natural19WithoutI");
   FixedModifications fixed_mods_; ///< fixed_mod: the residue masses of the de-novo alphabet
   std::map<double, std::vector<Residue>> aa_mass_map_;
   std::map<double, std::vector<std::vector<Residue>>> gap_mass_map_;
-  std::map<int, std::map<int, std::vector<String>>> edge_aa_map_;
+  std::map<int, std::map<int, std::vector<std::string>>> edge_aa_map_;
 
   std::vector<FLASHHelperClasses::Tag> tags_; // from scan to tags
 
@@ -216,7 +253,7 @@ private:
   std::set<double> n_term_shifts_;
   std::set<double> c_term_shifts_;
 
-  std::map<String, std::set<Size>> indexed_fasta_;
+  std::map<std::string, std::set<Size>> indexed_fasta_;
   bool consider_diff_ion_jumps_ = false;
   std::vector<Size> max_tag_counts_ {0, 0, 0, 50, 100, 200}; // tag count for length 0, 1, 2, 3, 4, 5
 
@@ -228,5 +265,10 @@ private:
   int max_gap_count_ = 0;
   int max_aa_in_gap_ = 2;
   double max_edge_mass_ = 0;
+
+  /// candidate sources beside the sequence tags (database indexes), created on first use
+  std::unique_ptr<MassLadderAlgorithm> mass_ladders_;
+  std::unique_ptr<MassLadderAlgorithm> reverse_mass_ladders_;
+  std::unique_ptr<FLASHGappedTaggerAlgorithm> gapped_tagger_;
 };
 } // namespace OpenMS

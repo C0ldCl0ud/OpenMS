@@ -60,36 +60,52 @@ public:
    * @param hits the candidate protein hits
    * @param dspec the deconvolved spectrum
    * @param spec_vec
-   * @param vec_pro
-   * @param rev_vec_pro
+   * @param vec_pro per protein, its rounded prefix residue sums, in the iteration order of an unordered_set built by inserting them
+   * (getBestMassShift_ breaks ties by that order)
+   * @param rev_vec_pro the same for the suffix residue sums
    * @param tags the sequence tags from FLASHTaggerAlgorithm
    * @param ppm mass ppm tolerance
    * @param multiple_hits_per_spec should multiple proteins be considered per spectrum or only the best protein should be considered?
    */
   void run(std::vector<ProteinHit>& hits,
-           const DeconvolvedSpectrum& dspec, const std::vector<int>& spec_vec, const std::vector<std::unordered_set<int>>& vec_pro,
-           const std::vector<std::unordered_set<int>>& rev_vec_pro, const std::vector<FLASHHelperClasses::Tag>& tags, double ppm, bool multiple_hits_per_spec);
+           const DeconvolvedSpectrum& dspec, const std::vector<int>& spec_vec, const std::vector<std::vector<int>>& vec_pro,
+           const std::vector<std::vector<int>>& rev_vec_pro, const std::vector<FLASHHelperClasses::Tag>& tags, double ppm, bool multiple_hits_per_spec);
 
   /// names of the variable modifications, in the order of the var_mod_penalty parameter
-  std::vector<String> getVariableModificationNames() const
+  std::vector<std::string> getVariableModificationNames() const
   {
-    std::vector<String> names;
+    std::vector<std::string> names;
     for (const auto& vm : var_mod_list_) names.push_back(vm.name);
     return names;
   }
   /// residues each variable modification can sit on (empty: any), in the same order
-  std::vector<String> getVariableModificationResidues() const
+  std::vector<std::string> getVariableModificationResidues() const
   {
-    std::vector<String> residues;
+    std::vector<std::string> residues;
     for (const auto& vm : var_mod_list_) residues.push_back(vm.residues);
     return residues;
   }
-  /// position of each variable modification: 0 anywhere, 1 proteoform N-terminal residue, 2 proteoform C-terminal residue
+  /// position of each variable modification: 0 anywhere, 1 proteoform N-terminal residue, 2 proteoform C-terminal residue, 3 protein
+  /// N-terminal residue
   std::vector<int> getVariableModificationPositions() const
   {
     std::vector<int> positions;
     for (const auto& vm : var_mod_list_) positions.push_back(vm.position);
     return positions;
+  }
+  /// mass of each variable modification, in the same order
+  std::vector<double> getVariableModificationMasses() const
+  {
+    std::vector<double> masses;
+    for (const auto& vm : var_mod_list_) masses.push_back(vm.mass);
+    return masses;
+  }
+  /// residues each variable modification needs (2 for a residue written twice, e.g. "CC"), in the same order
+  std::vector<int> getVariableModificationSites() const
+  {
+    std::vector<int> sites;
+    for (const auto& vm : var_mod_list_) sites.push_back(vm.sites);
+    return sites;
   }
 
   /// fill the characterized proteoforms in @p hits
@@ -137,11 +153,28 @@ public:
   /// proteoforms (protein length, modification mass) among the paths of a mode within @p margin of that mode's best score is also extended
   /// with each of the next @p max_alternatives of them in that mode (the best one in the other modes), and the hit with the best extension
   /// score + scorer is kept (the usual one among equal ones). Targets and decoys alike. Without (the default): one path, as before.
-  void setPathAlternatives(std::function<double(const ProteinHit&)> scorer, int max_alternatives, int margin)
+  /// With @p raw_only, the paths of a mode are taken in the order of their score without a margin (as far down as needed for the next
+  /// @p max_alternatives distinct proteoforms); the first-ranked hit is kept unless another one has a scorer value higher by at least 1
+  /// (then the one of the highest scorer value).
+  /// With @p groups, the choice is left to the caller: the hit that would be kept without it (the best extension score + scorer among
+  /// the paths within @p margin) is returned with the meta value CandidateRank 0, and the hits of the other distinct paths (the next
+  /// @p max_alternatives of a mode, of any score) with CandidateRank 1, 2, ...; all carry CandidateOf, the index of their candidate.
+  void setPathAlternatives(std::function<double(const ProteinHit&)> scorer, int max_alternatives, int margin, bool raw_only = false, bool groups = false)
   {
     alternative_scorer_ = std::move(scorer);
     max_path_alternatives_ = alternative_scorer_ ? std::max(0, max_alternatives) : 0;
     path_alternative_margin_ = std::max(0, margin);
+    alternative_raw_only_ = raw_only && ! groups && max_path_alternatives_ > 0;
+    alternative_groups_ = groups && max_path_alternatives_ > 0;
+  }
+
+  /// Trial (FLASHTnT native_path_pool / native_path_window): @p pool > 0 keeps, beside the candidate's first path, only the @p pool
+  /// distinct alternatives of the highest extension score pooled over the modes for the choice by the scorer; @p no_window takes the
+  /// alternatives of a mode in the order of their score without the margin (as the candidate groups do). Call after setPathAlternatives.
+  void setPathAlternativePool(int pool, bool no_window)
+  {
+    alternative_pool_ = max_path_alternatives_ > 0 ? std::max(0, pool) : 0;
+    alternative_no_window_ = no_window && max_path_alternatives_ > 0;
   }
 
 protected:
@@ -257,12 +290,12 @@ private:
     const MSSpectrum* cur_node_spec_ = nullptr;
     const MSSpectrum* cur_tol_spec_ = nullptr;
     /// the protein sequence in the orientation of the current mode's protein masses (reversed for mode 0)
-    String cur_oriented_seq_;
+    std::string cur_oriented_seq_;
     /// per mode, the fragment series of each node: 0 a/b/x/y, 1 c/z, -1 node 0, the precursor or a merged node of both
     std::map<int, std::vector<int>> node_series_map_;
-    /// with report_matched_masses_, per mode: the deconvolved-spectrum index of each mass of the mode before merging (node_source_map_, in
-    /// mass order) and, per node of node_spec_map_, the range [first, last] of those masses merged into it (first > last: node 0 and the
-    /// precursor node, which are no masses)
+    /// per mode: the deconvolved-spectrum index of each mass of the mode before merging (node_source_map_, in mass order) and, per node
+    /// of node_spec_map_, the range [first, last] of those masses merged into it (first > last: node 0 and the precursor node, which are
+    /// no masses). Reported with report_matched_masses_; the report of a path reads them always (sameMasses_).
     std::map<int, std::vector<int>> node_source_map_;
     std::map<int, std::vector<std::pair<int, int>>> node_range_map_;
     const std::vector<int>* cur_node_series_ = nullptr;
@@ -274,6 +307,7 @@ private:
     double cur_mass_slack_ = 0;
     /// per series, the cleavage weight of a matched mass at each protein index of the current mode (index k: the bond after k residues)
     std::vector<int> cur_bond_weight_[2];
+    std::vector<int> cur_var_penalty_; ///< extension_score loglr: the penalty of each variable modification on this protein
     /// the fixed modifications of the hit's entry (setFixedModifications; nullptr: none), and their kinds per residue (bits 1 side chain,
     /// 2 N-terminal, 4 C-terminal) in the orientation of cur_oriented_seq_ (empty: none)
     const std::vector<std::pair<int, double>>* fixed_ = nullptr;
@@ -284,9 +318,9 @@ private:
   /// a variable modification: a residue-specific mass shift searched with its own count, independently of blind modifications
   struct VariableModification
   {
-    String name;
+    std::string name;
     double mass = 0;
-    String residues;       ///< one-letter codes of the residues it can sit on; empty or "*" for any residue
+    std::string residues;       ///< one-letter codes of the residues it can sit on; empty or "*" for any residue
     int position = 0;      ///< 0 anywhere, 1 proteoform N-terminal residue, 2 proteoform C-terminal residue, 3 protein N-terminal residue
                            ///< (the proteoform's first residue and the protein's first, or its second after an initiator Met)
     int unimod = -1;
@@ -306,7 +340,7 @@ private:
   std::vector<double> blind_mod_masses_;
   std::vector<Size> blind_mod_offsets_;
   std::vector<int> blind_mod_unimods_;
-  std::vector<String> blind_mod_ids_;
+  std::vector<std::string> blind_mod_ids_;
   /// per bucket of 1 / blind_mod_bucket_scale_ Da from blind_mod_masses_.front(), the first mass index in it: where blindModLowerBound_ starts
   std::vector<UInt> blind_mod_buckets_;
   double blind_mod_bucket_scale_ = 0;
@@ -356,13 +390,14 @@ private:
   /// can the modifications of @p combination sit on distinct residues among @p seq[from, to) (current mode orientation)?
   /// @p n_site / @p c_site: the index in @p seq of the proteoform's N- / C-terminal residue if this stretch can reach it, else -1;
   /// @p occupied: per residue of @p seq, the kinds of its fixed modifications (HitInformation::cur_occupied_), nullptr: none
-  bool combinationFits_(const VariableModificationCombination& combination, const String& seq, int from, int to, int n_site, int c_site,
+  bool combinationFits_(const VariableModificationCombination& combination, const std::string& seq, int from, int to, int n_site, int c_site,
                         const std::uint8_t* occupied = nullptr) const;
 
   /// names of the variable modification combinations of mass @p mass within @p tol that fit @p seq[from, to); @p site is the only
-  /// possible residue (index in @p seq) if a single one-site modification fits at a single residue, else -1
-  String variableModificationNames_(double mass, double tol, const String& seq, int from, int to, int n_site, int c_site, String& accessions,
-                                    int& site, const std::uint8_t* occupied = nullptr) const;
+  /// possible residue (index in @p seq) if a single one-site modification fits at a single residue, else -1; @p theoretical_mass the
+  /// mass of the fitting combination closest to @p mass (unchanged if none fits)
+  std::string variableModificationNames_(double mass, double tol, const std::string& seq, int from, int to, int n_site, int c_site, std::string& accessions,
+                                    int& site, double& theoretical_mass, const std::uint8_t* occupied = nullptr) const;
 
   /// whether a variable modification at @p position (0 anywhere, 1 N-terminal, 2 C-terminal) may sit on a residue with fixed kinds @p bits
   static bool freeFor_(std::uint8_t bits, int position)
@@ -371,7 +406,7 @@ private:
   }
 
   /// whether residue @p p of @p seq (a prefix orientation) is the protein's N-terminal residue: the first, or the second after an initiator Met
-  static bool isProteinNTerminal_(const String& seq, int p)
+  static bool isProteinNTerminal_(const std::string& seq, int p)
   {
     return p == 0 || (p == 1 && ! seq.empty() && seq[0] == 'M');
   }
@@ -379,9 +414,14 @@ private:
   /// the residues that can carry the shift between two matched masses of a path, (@p pre_node, @p pre_pro) and (@p node, @p pro), whose
   /// summed shift at (@p node, @p pro) is @p mass_shift: [@p pre_pro, returned end) in this mode's orientation, where the end is the first
   /// protein index in (@p pre_pro, @p pro) that a mass in between matches with the whole shift, else @p pro. Used for the DAG edge and for
-  /// the report of the path, so that a variable modification is tested and named on the same residues.
+  /// the report of the path, so that a variable modification is tested and named on the same residues. The report passes @p skip, the
+  /// nodes (by index, non-zero: skipped) whose masses another node of the path already reads the other way round (sameMasses_).
   int shiftRangeEnd_(const MSSpectrum& node_spec, const MSSpectrum& tol_spec, const std::vector<double>& pro_masses, int pre_node, int pre_pro,
-                     int node, int pro, double mass_shift) const;
+                     int node, int pro, double mass_shift, const std::vector<char>* skip = nullptr) const;
+
+  /// whether nodes @p a and @p b (not node 0) were merged from the same two or more deconvolved masses (@p ranges, @p sources:
+  /// HitInformation::node_range_map_ and node_source_map_ of the mode): one pair of complementary fragments, read both ways round
+  static bool sameMasses_(const std::vector<std::pair<int, int>>& ranges, const std::vector<int>& sources, int a, int b);
 
   /// largest |mass| that up to @p count variable modifications can explain (0 without them)
   double varModRoom_(int count) const
@@ -422,11 +462,11 @@ private:
   void updateHitInformation_(const DeconvolvedSpectrum& dspec, HitInformation& hi,
                    double max_mass);
 
-  static int getBestMassShift_(const std::vector<int>& spec_vec, const std::unordered_set<int>& pro_vec);
+  static int getBestMassShift_(const std::vector<int>& spec_vec, const std::vector<int>& pros);
 
   /// of the placements @p positions of @p tag on @p seq (by its letters), those whose residues, with the fixed modifications @p fixed
   /// (position in @p seq, mass), have the mass span of the tag's masses; a tag with lowercase letters is only kept off fixed residues
-  void keepFixedConsistentPlacements_(const String& seq, const FLASHHelperClasses::Tag& tag, const std::vector<std::pair<int, double>>& fixed,
+  void keepFixedConsistentPlacements_(const std::string& seq, const FLASHHelperClasses::Tag& tag, const std::vector<std::pair<int, double>>& fixed,
                                       std::vector<int>& positions) const;
 
   /**
@@ -443,7 +483,8 @@ private:
    */
   void run_(const ProteinHit& hit, HitInformation& hi,
             const std::vector<FLASHHelperClasses::Tag>& matched_tags, std::vector<std::pair<bool, std::vector<int>>>& tag_positions,
-            std::map<int, std::vector<Size>>& all_paths_per_mode, int max_mod_cntr_for_last_mode, int alternative, int& alternatives); // per hit
+            std::map<int, std::vector<Size>>& all_paths_per_mode, int max_mod_cntr_for_last_mode, int alternative, int& alternatives,
+            int* alternatives_in_margin = nullptr, bool within_margin_only = false); // per hit
 
   /**
    * get the vertex number from the values describing the position on the multidimensional graph for extension algorithm
@@ -538,6 +579,13 @@ private:
   /// log2(cleavage rate / mean) of a bond by the residue before and after it, per series (0 b/y, 1 c/z), indexed by residue - 'A'
   double cleavage_before_[2][26] = {}, cleavage_after_[2][26] = {};
   double cleavage_weight_ = 0;
+  /// extension_score loglr (trial): matched masses, the cleavage term and the penalties as log10 likelihood ratios, in units of
+  /// 1 / loglr_points_ log10 (the path scores stay integers; the DAG packs them)
+  bool loglr_ = false;
+  static constexpr int loglr_points_ = 3;
+  static constexpr double loglr_residue_mass_ = 111.05; ///< mean residue mass (the density of the residue sums of a protein, L / M)
+  int truncationPenalty_(Size length) const;
+  int blindPenalty_(Size length, double tol, bool unimod) const;
   /// fill the built-in cleavage tables, or read cleavage_table (series<TAB>before|after<TAB>residue<TAB>log2 ratio)
   void loadCleavageTables_();
   std::vector<double> suffix_shifts_;
@@ -551,6 +599,11 @@ private:
   std::function<double(const ProteinHit&)> alternative_scorer_;
   int max_path_alternatives_ = 0;
   int path_alternative_margin_ = 0;
+  bool alternative_raw_only_ = false;
+  bool alternative_groups_ = false;
+  int alternative_pool_ = 0;
+  bool alternative_no_window_ = false;
+  double alternative_raw_margin_ = 1.0;
   /// per database entry, its fixed modifications (position, mass) and their kinds (setFixedModifications); nullptr: none
   const std::vector<std::vector<std::pair<int, double>>>* fixed_masses_ = nullptr;
   FixedModifications fixed_mods_; ///< fixed_mod: the residue masses of the search

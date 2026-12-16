@@ -38,10 +38,58 @@ namespace OpenMS
                                  [](const PeakGroup& pg) { return pg.getTargetDecoyType() == PeakGroup::TargetDecoyType::target; });
     }
 
+    // The masses of the isolation window of an MSn spectrum (DeconvolvedSpectrum::getPrecursorMassIntensityMap) as two space separated
+    // lists, the masses and their shares of the total window intensity, the precursor first; pg_intensity is the window intensity of the
+    // precursor. The window masses are those of the one survey spectrum the precursor was found in. The precursor mass is the mass of
+    // its MS1 feature at the isotope label chosen with the fragments, so it differs from its window mass by a few ppm (1-99 % of 222,663
+    // precursors of 15 iodoTMT runs: -5.8..+5.5 ppm) and at most one isotope. The precursor is therefore the window mass nearest to the
+    // precursor mass within 10 ppm, the same isotope before a neighbouring one. A precursor that is not among the window masses (taken
+    // from another survey spectrum or given from outside) leaves pg_intensity 0 and the lists without a leading precursor entry.
+    void windowMasses(const DeconvolvedSpectrum& dspec, double total_int, double& pg_intensity, std::string& mass_str, std::string& int_str)
+    {
+      const auto& window = dspec.getPrecursorMassIntensityMap();
+      const double pm = dspec.getPrecursorPeakGroup().getMonoMass();
+      const double iso = dspec.getPrecursorPeakGroup().getIsotopeDaDistance();
+      int best = -1;
+      double best_cost = 2.0; // the isotope distance (0 or 1) + the residual relative to 10 ppm (below 1)
+      for (Size i = 0; i < window.size(); i++)
+      {
+        const double m = std::get<0>(window[i]);
+        if (m <= 0) continue; // the total intensity entry
+        const double k = std::round((m - pm) / iso);
+        if (std::abs(k) > 1) continue;
+        const double residual = std::abs(m - pm - k * iso) / (pm * 1e-5);
+        if (residual >= 1) continue;
+        const double cost = std::abs(k) + residual;
+        if (cost < best_cost)
+        {
+          best_cost = cost;
+          best = (int)i;
+        }
+      }
+      std::stringstream mass_ss, int_ss;
+      if (best >= 0)
+      {
+        pg_intensity = std::get<1>(window[best]);
+        mass_ss << std::to_string(std::get<0>(window[best])) << " ";
+        int_ss << pg_intensity / total_int << " ";
+      }
+      for (Size i = 0; i < window.size(); i++)
+      {
+        if ((int)i == best || std::get<0>(window[i]) <= 0) continue;
+        mass_ss << std::to_string(std::get<0>(window[i])) << " ";
+        int_ss << std::get<1>(window[i]) / total_int << " ";
+      }
+      mass_str = mass_ss.str();
+      int_str = int_ss.str();
+      if (! mass_str.empty()) mass_str.pop_back();
+      if (! int_str.empty()) int_str.pop_back();
+    }
+
     /// TopPIC's name of an activation method: TopPIC knows CID, HCD, ETD, ETCID, ETHCD, MPD and UVPD (res/base_data/activation_base.xml
     /// of TopPIC 2.1) and stops at any other name; ECD gives the c/z-dot ions of ETD, photodissociation those of UVPD, infrared
     /// multiphoton dissociation those of MPD, the other collisional methods those of CID. Empty if unknown.
-    String topPICActivation_(const Precursor::ActivationMethod method)
+    std::string topPICActivation_(const Precursor::ActivationMethod method)
     {
       switch (method)
       {
@@ -113,7 +161,7 @@ namespace OpenMS
 
     /// the rows of the non-empty spectrum @p dspec into @p fs, numbered from @p index on (advanced past them); noise decoys are written as
     /// noiseDecoyCopies_ says, from @p carry on (advanced)
-    void writeDeconvolvedMasses_(DeconvolvedSpectrum& dspec, std::ostream& fs, const String& file_name, const FLASHHelperClasses::PrecalculatedAveragine& avg,
+    void writeDeconvolvedMasses_(DeconvolvedSpectrum& dspec, std::ostream& fs, const std::string& file_name, const FLASHHelperClasses::PrecalculatedAveragine& avg,
                                  const FLASHHelperClasses::PrecalculatedAveragine& decoy_avg, double tol, const bool write_detail, const bool report_decoy,
                                  const double noise_decoy_weight, uint& index, double& carry,
                                  const std::vector<std::pair<double, Size>>* abundances = nullptr)
@@ -123,10 +171,10 @@ namespace OpenMS
     std::stringstream precursor_ss;
     if (dspec.getOriginalSpectrum().getMSLevel() > 1)
     {
-      // the decoy precursor mass of the isolation window (FLASHTnT -decoy_precursor) and its weight in the FDR
-      const String decoy_precursor = dspec.getDecoyPrecursorMass() > 0
-                                       ? String(std::to_string(dspec.getDecoyPrecursorMass())) + "\t" + String(dspec.getDecoyPrecursorWeight()) + "\t"
-                                       : String("NaN\tNaN\t");
+      // the decoy precursor mass of the isolation window (FLASHTnT -precursor_FDR) and its weight in the FDR
+      const std::string decoy_precursor = dspec.getDecoyPrecursorMass() > 0
+                                       ? std::to_string(dspec.getDecoyPrecursorMass()) + "\t" + StringUtils::toStr(dspec.getDecoyPrecursorWeight()) + "\t"
+                                       : std::string("NaN\tNaN\t");
       precursor_ss << dspec.getPrecursorScanNumber() << "\t"
                    << (dspec.getPrecursorPeakGroup().getFeatureIndex() == 0 ? "NaN" : std::to_string(dspec.getPrecursorPeakGroup().getFeatureIndex()))
                    << "\t" << std::to_string(dspec.getPrecursor().getMZ()) << "\t"  << dspec.getPrecursor().getIntensity() << "\t";
@@ -148,47 +196,9 @@ namespace OpenMS
       }
       else
       {
-        std::stringstream mass_ss, int_ss;
         double pg_intensity = 0;
-        for (const auto& [m, it] : dspec.getPrecursorMassIntensityMap())
-        {
-          if (std::abs(m - dspec.getPrecursorPeakGroup().getMonoMass()) < 0.0001)
-          {
-            pg_intensity = it;
-            mass_ss << std::to_string(m) <<" ";
-            break;
-          }
-        }
-
-        for (const auto& [m, it] : dspec.getPrecursorMassIntensityMap())
-        {
-          if (std::abs(m - dspec.getPrecursorPeakGroup().getMonoMass()) < 0.0001) continue;
-          if (m <= 0)
-          {
-            continue;
-          }
-          mass_ss << std::to_string(m) <<" ";
-        }
-
-        for (const auto& [m, it] : dspec.getPrecursorMassIntensityMap())
-        {
-          if (std::abs(m - dspec.getPrecursorPeakGroup().getMonoMass()) < 0.0001)
-          {
-            int_ss << it / total_int << " ";
-            break;
-          }
-        }
-        for (const auto& [m, it] : dspec.getPrecursorMassIntensityMap())
-        {
-          if (std::abs(m - dspec.getPrecursorPeakGroup().getMonoMass()) < 0.0001) continue;
-          if (m <= 0) continue;
-          int_ss << it / total_int << " ";
-        }
-
-        auto mass_str = mass_ss.str();
-        auto int_str = int_ss.str();
-        if (!mass_str.empty()) mass_str.pop_back();
-        if (!int_str.empty()) int_str.pop_back();
+        std::string mass_str, int_str;
+        windowMasses(dspec, total_int, pg_intensity, mass_str, int_str);
 
         precursor_ss << dspec.getPrecursor().getCharge() << "\t" << dspec.getPrecursorPeakGroup().getChargeSNR(dspec.getPrecursor().getCharge()) << "\t"
                      << std::to_string(dspec.getPrecursorPeakGroup().getMonoMass()) << "\t"
@@ -388,7 +398,7 @@ namespace OpenMS
   }
   } // namespace
 
-  void FLASHDeconvSpectrumFile::writeDeconvolvedMasses(DeconvolvedSpectrum& dspec, std::fstream& fs, const String& file_name, const FLASHHelperClasses::PrecalculatedAveragine& avg, const FLASHHelperClasses::PrecalculatedAveragine& decoy_avg, double tol,
+  void FLASHDeconvSpectrumFile::writeDeconvolvedMasses(DeconvolvedSpectrum& dspec, std::fstream& fs, const std::string& file_name, const FLASHHelperClasses::PrecalculatedAveragine& avg, const FLASHHelperClasses::PrecalculatedAveragine& decoy_avg, double tol,
                                                        const bool write_detail, const bool report_decoy, const double noise_decoy_weight,
                                                        const std::vector<std::pair<double, Size>>* abundances)
   {
@@ -406,7 +416,7 @@ namespace OpenMS
   }
 
   void FLASHDeconvSpectrumFile::writeDeconvolvedMasses(std::vector<DeconvolvedSpectrum>& spectra, std::vector<std::fstream>& streams,
-                                                       const std::vector<String>& out_files, const String& file_name,
+                                                       const std::vector<std::string>& out_files, const std::string& file_name,
                                                        const FLASHHelperClasses::PrecalculatedAveragine& avg,
                                                        const FLASHHelperClasses::PrecalculatedAveragine& decoy_avg, const std::vector<double>& tols,
                                                        const bool write_detail, const bool report_decoy, const std::vector<double>& noise_decoy_weights,
@@ -697,47 +707,9 @@ namespace OpenMS
 
       if (precursor_found)
       {
-        std::stringstream mass_ss, int_ss;
         double pg_intensity = 0;
-        for (const auto& [m, it] : dspec.getPrecursorMassIntensityMap())
-        {
-          if (std::abs(m - dspec.getPrecursorPeakGroup().getMonoMass()) < 0.0001)
-          {
-            pg_intensity = it;
-            mass_ss << std::to_string(m) << " ";
-            break;
-          }
-        }
-
-        for (const auto& [m, it] : dspec.getPrecursorMassIntensityMap())
-        {
-          if (std::abs(m - dspec.getPrecursorPeakGroup().getMonoMass()) < 0.0001) continue;
-          if (m <= 0)
-          {
-            continue;
-          }
-          mass_ss << std::to_string(m) << " ";
-        }
-
-        for (const auto& [m, it] : dspec.getPrecursorMassIntensityMap())
-        {
-          if (std::abs(m - dspec.getPrecursorPeakGroup().getMonoMass()) < 0.0001)
-          {
-            int_ss << it / total_int << " ";
-            break;
-          }
-        }
-        for (const auto& [m, it] : dspec.getPrecursorMassIntensityMap())
-        {
-          if (std::abs(m - dspec.getPrecursorPeakGroup().getMonoMass()) < 0.0001) continue;
-          if (m <= 0) continue;
-          int_ss << it / total_int << " ";
-        }
-
-        auto mass_str = mass_ss.str();
-        auto int_str = int_ss.str();
-        if (! mass_str.empty()) mass_str.pop_back();
-        if (! int_str.empty()) int_str.pop_back();
+        std::string mass_str, int_str;
+        windowMasses(dspec, total_int, pg_intensity, mass_str, int_str);
 
         ss << std::to_string(dspec.getDeconvolvedPrecursor().getMZ()) << "\t" << dspec.getDeconvolvedPrecursor().getIntensity() << "\t"
            << pg_intensity << "\t" << dspec.getPrecursorMassIntensityMap().size() - 1 << "\t" << mass_str << "\t" << int_str << "\t";
@@ -749,7 +721,7 @@ namespace OpenMS
 
       ss << total_int << "\t" << dspec.getOriginalSpectrum().getRT() << "\t" << countTargetMasses(dspec) << "\t" << ch_count << "\t"
          << (dspec.getActivationMethod() < Precursor::ActivationMethod::SIZE_OF_ACTIVATIONMETHOD
-               ? Precursor::NamesOfActivationMethodShort[dspec.getActivationMethod()]
+               ? Precursor::NamesOfActivationMethodShort[static_cast<Size>(dspec.getActivationMethod())]
                : "N/A")
          << "\t" << dspec.getPrecursor().getActivationEnergy();
 
@@ -821,7 +793,7 @@ namespace OpenMS
     }
   }
 
-  void FLASHDeconvSpectrumFile::writeMzML(const MSExperiment& map, std::vector<DeconvolvedSpectrum>& deconvolved_spectra, const String& deconvolved_mzML_file, const String& annotated_mzML_file,
+  void FLASHDeconvSpectrumFile::writeMzML(const MSExperiment& map, std::vector<DeconvolvedSpectrum>& deconvolved_spectra, const std::string& deconvolved_mzML_file, const std::string& annotated_mzML_file,
                                           int mzml_charge, DoubleList tols)
   {
     if (deconvolved_mzML_file.empty() && annotated_mzML_file.empty())
@@ -910,7 +882,7 @@ namespace OpenMS
     fs << "####################### Parameters ######################\n";
   }
 
-  void FLASHDeconvSpectrumFile::writeTopFD(DeconvolvedSpectrum& dspec, std::fstream& fs, const String& filename, const double qval_threshold, const uint min_ms_level)
+  void FLASHDeconvSpectrumFile::writeTopFD(DeconvolvedSpectrum& dspec, std::fstream& fs, const std::string& filename, const double qval_threshold, const uint min_ms_level)
   {
     std::stringstream ss;
     UInt ms_level = dspec.getOriginalSpectrum().getMSLevel();
@@ -951,7 +923,7 @@ namespace OpenMS
          << "PRECURSOR_WINDOW_END=" << dspec.getPrecursor().getIsolationWindowUpperOffset() + isolationTargetMz_(dspec.getPrecursor()) << "\n";
 
       // TopPIC's activation name (TopPIC stops at a name it does not know, e.g. ECD or EThcD)
-      const String activation = topPICActivation_(dspec.getActivationMethod());
+      const std::string activation = topPICActivation_(dspec.getActivationMethod());
       if (!activation.empty())
       {
         ss << "ACTIVATION=" << activation << "\n";

@@ -382,7 +382,7 @@ namespace OpenMS
     std::vector<int> spentAuthoredCharges_(int nominal_mass) const;
 
     /// Parse TSV inclusion list file
-    void parseInclusionListTSV_(const String& filename);
+    void parseInclusionListTSV_(const std::string& filename);
   };
 
 } // namespace OpenMS

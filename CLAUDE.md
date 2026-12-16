@@ -20,7 +20,7 @@ Headers in `src/openms/include/OpenMS/ANALYSIS/TOPDOWN/`, sources in
 `Refine`, `ScanCommand`, `ScanCommandQueue`, `ScanRole`, `SearchPool`, plus the offline `ScanCommandJoin`.
 `sources.cmake` is not a reliable header inventory; glob the directory.
 
-### The untouchable boundary
+### Where each subsystem lives
 
 | | Files | Status |
 |---|---|---|

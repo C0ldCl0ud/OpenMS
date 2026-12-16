@@ -9,16 +9,19 @@
 #pragma once
 
 #include <iosfwd>
+#include <algorithm>
 #include <map>
 #include <set>
 #include <string>
+#include <functional>
+#include <vector>
 
 #include <OpenMS/CONCEPT/Types.h>
+#include <OpenMS/CONCEPT/HashUtils.h>
+#include <OpenMS/CHEMISTRY/Element.h>
 
 namespace OpenMS
 {
-  class String;
-  class Element;
   class ElementDB;
   class IsotopeDistribution;
   class IsotopePatternGenerator;
@@ -59,8 +62,32 @@ namespace OpenMS
   {
 
 protected:
-	  /// Internal typedef for the used map type
-	  typedef std::map<const Element*, SignedSize> MapType_;
+    /**
+      @brief Orders the elements of a formula independently of where the Element objects are in memory
+
+      By atomic number, then by the length and the text of the symbol: an element ("C") comes before its isotopes, which
+      ElementDB names by their mass number ("(12)C", "(13)C"), and the isotopes come in the order of their mass numbers.
+      Iterating over a formula (e.g. to sum up its weight) therefore visits the elements in the same order in every run;
+      the addresses of the Element objects differ between runs (e.g. with the randomized heap of Windows), and a
+      different order of the additions changes the last bits of the weights. ElementDB keeps atomic number and symbol
+      when it updates an element. Only distinct elements with the same atomic number and symbol are ordered by address.
+    */
+    struct ElementLess_
+    {
+      bool operator()(const Element* a, const Element* b) const
+      {
+        if (a == nullptr || b == nullptr) return std::less<const Element*>()(a, b);
+        if (a->getAtomicNumber() != b->getAtomicNumber()) return a->getAtomicNumber() < b->getAtomicNumber();
+        const std::string& symbol_a = a->getSymbol();
+        const std::string& symbol_b = b->getSymbol();
+        if (symbol_a.size() != symbol_b.size()) return symbol_a.size() < symbol_b.size();
+        if (symbol_a != symbol_b) return symbol_a < symbol_b;
+        return std::less<const Element*>()(a, b);
+      }
+    };
+
+	  /// Internal typedef for the used map type (elements in the order of ElementLess_)
+	  typedef std::map<const Element*, SignedSize, ElementLess_> MapType_;
 
 public:
     /** @name Typedefs
@@ -90,7 +117,7 @@ public:
 
       @throw throws ParseError if the formula cannot be parsed
     */
-    explicit EmpiricalFormula(const String& rhs);
+    explicit EmpiricalFormula(const std::string& rhs);
 
     /// Constructor with element pointer and number
     EmpiricalFormula(SignedSize number, const Element* element, SignedSize charge = 0);
@@ -102,11 +129,11 @@ public:
      /**
      @brief Create EmpiricalFormula object from a String
 
-     @param rhs Input string
+     @param[in] rhs Input string
 
      @throws Exception::ParseError if the formula cannot be parsed
    */
-    static EmpiricalFormula fromString(const String& rhs)
+    static EmpiricalFormula fromString(const std::string& rhs)
     {
       EmpiricalFormula ef(rhs);
       return ef;
@@ -130,13 +157,13 @@ public:
     /**
       @brief Fills this EmpiricalFormula with an approximate elemental composition for a given average weight and approximate elemental stoichiometry
 
-      @param average_weight: Average weight to estimate an EmpiricalFormula for
-      @param C: The approximate relative stoichiometry of Carbons to other elements in this molecule
-      @param H: The approximate relative stoichiometry of Hydrogens to other elements in this molecule
-      @param N: The approximate relative stoichiometry of Nitrogens to other elements in this molecule
-      @param O: The approximate relative stoichiometry of Oxygens to other elements in this molecule
-      @param S: The approximate relative stoichiometry of Sulfurs to other elements in this molecule
-      @param P: The approximate relative stoichiometry of Phosphoruses to other elements in this molecule
+      @param[in] average_weight Average weight to estimate an EmpiricalFormula for
+      @param[in] C The approximate relative stoichiometry of Carbons to other elements in this molecule
+      @param[in] H The approximate relative stoichiometry of Hydrogens to other elements in this molecule
+      @param[in] N The approximate relative stoichiometry of Nitrogens to other elements in this molecule
+      @param[in] O The approximate relative stoichiometry of Oxygens to other elements in this molecule
+      @param[in] S The approximate relative stoichiometry of Sulfurs to other elements in this molecule
+      @param[in] P The approximate relative stoichiometry of Phosphoruses to other elements in this molecule
 
       @return bool flag for whether the approximation succeeded without requesting negative hydrogens. true = no problems, 1 = negative hydrogens requested.
     */
@@ -145,13 +172,13 @@ public:
     /**
       @brief Fills this EmpiricalFormula with an approximate elemental composition for a given monoisotopic weight and approximate elemental stoichiometry
 
-      @param mono_weight: Monoisotopic weight to estimate an EmpiricalFormula for
-      @param C: The approximate relative stoichiometry of Carbons to other elements in this molecule
-      @param H: The approximate relative stoichiometry of Hydrogens to other elements in this molecule
-      @param N: The approximate relative stoichiometry of Nitrogens to other elements in this molecule
-      @param O: The approximate relative stoichiometry of Oxygens to other elements in this molecule
-      @param S: The approximate relative stoichiometry of Sulfurs to other elements in this molecule
-      @param P: The approximate relative stoichiometry of Phosphoruses to other elements in this molecule
+      @param[in] mono_weight Monoisotopic weight to estimate an EmpiricalFormula for
+      @param[in] C The approximate relative stoichiometry of Carbons to other elements in this molecule
+      @param[in] H The approximate relative stoichiometry of Hydrogens to other elements in this molecule
+      @param[in] N The approximate relative stoichiometry of Nitrogens to other elements in this molecule
+      @param[in] O The approximate relative stoichiometry of Oxygens to other elements in this molecule
+      @param[in] S The approximate relative stoichiometry of Sulfurs to other elements in this molecule
+      @param[in] P The approximate relative stoichiometry of Phosphoruses to other elements in this molecule
 
       @return bool flag for whether the approximation succeeded without requesting negative hydrogens. true = no problems, 1 = negative hydrogens requested.
     */
@@ -161,13 +188,13 @@ public:
       @brief Fills this EmpiricalFormula with an approximate elemental composition for a given average weight,
       exact number of sulfurs, and approximate elemental stoichiometry
 
-      @param average_weight: Average weight to estimate an EmpiricalFormula for
-      @param S: The exact number of Sulfurs in this molecule
-      @param C: The approximate relative stoichiometry of Carbons to other elements (excluding Sulfur) in this molecule
-      @param H: The approximate relative stoichiometry of Hydrogens to other elements (excluding Sulfur) in this molecule
-      @param N: The approximate relative stoichiometry of Nitrogens to other elements (excluding Sulfur) in this molecule
-      @param O: The approximate relative stoichiometry of Oxygens to other elements (excluding Sulfur) in this molecule
-      @param P: The approximate relative stoichiometry of Phosphoruses to other elements (excluding Sulfur) in this molecule
+      @param[in] average_weight Average weight to estimate an EmpiricalFormula for
+      @param[in] S The exact number of Sulfurs in this molecule
+      @param[in] C The approximate relative stoichiometry of Carbons to other elements (excluding Sulfur) in this molecule
+      @param[in] H The approximate relative stoichiometry of Hydrogens to other elements (excluding Sulfur) in this molecule
+      @param[in] N The approximate relative stoichiometry of Nitrogens to other elements (excluding Sulfur) in this molecule
+      @param[in] O The approximate relative stoichiometry of Oxygens to other elements (excluding Sulfur) in this molecule
+      @param[in] P The approximate relative stoichiometry of Phosphoruses to other elements (excluding Sulfur) in this molecule
 
       @return bool flag for whether the approximation succeeded without requesting negative hydrogens. true = no problems, false = negative hydrogens requested.
    */
@@ -179,7 +206,7 @@ public:
       The details of the calculation of the isotope distribution
       are described in the doc to the CoarseIsotopePatternGenerator class.
 
-      @param method: the method that will be used for the calculation of the IsotopeDistribution
+      @param[in] method the method that will be used for the calculation of the IsotopeDistribution
     */
     IsotopeDistribution getIsotopeDistribution(const IsotopePatternGenerator& method) const;
 
@@ -188,9 +215,9 @@ public:
       and conditioned on a set of isolated precursor isotopes.
 
       The max_depth of the isotopic distribution is set to max(precursor_isotopes)+1.
-      @param precursor: the empirical formula of the precursor
-      @param precursor_isotopes: the precursor isotopes that were isolated
-      @param method: the method that will be used for the calculation of the IsotopeDistribution
+      @param[in] precursor the empirical formula of the precursor
+      @param[in] precursor_isotopes the precursor isotopes that were isolated
+      @param[in] method the method that will be used for the calculation of the IsotopeDistribution
       @return the conditional IsotopeDistribution of the fragment
     */
     IsotopeDistribution getConditionalFragmentIsotopeDist(const EmpiricalFormula& precursor,
@@ -209,8 +236,43 @@ public:
     /// sets the charge
     void setCharge(Int charge);
 
+    /**
+      @brief Makes ionization explicit: adds @p count copies of @p adduct (default: a hydrogen atom)
+             to the formula and resets the charge to zero.
+
+      This is the recommended, explicit replacement for relying on the implicit charge handling of the
+      isotope pattern generators (CoarseIsotopePatternGenerator / FineIsotopePatternGenerator), which
+      silently added 'charge'-many hydrogen atoms. After calling this, the formula is neutral but its
+      composition (and therefore its mass and isotope pattern) reflects the added adducts, so an isotope
+      pattern generated from the result is shifted exactly as the deprecated implicit behavior did.
+
+      Example (reproduces the old @c setCharge(q) pattern):
+      @code
+      EmpiricalFormula ef("C6H12O6");
+      ef.addChargeAdduct(2);              // add 2 H atoms, charge is now 0
+      gen.run(ef);                        // shifted pattern, no deprecation warning
+      @endcode
+
+      @note Whole hydrogen @b atoms (proton + electron) are added. For a physically exact protonated
+            @e m/z you additionally have to divide by the charge and account for the electron mass yourself.
+
+      @warning The charge is always reset to zero, regardless of @p count. When migrating a formula that
+               already carries a non-zero charge, pass that charge explicitly (e.g.
+               @c ef.addChargeAdduct(ef.getCharge()) ); passing a @p count that does not match the
+               existing charge yields a composition inconsistent with the original ion.
+      @note A negative @p count subtracts adduct atoms and may drive an element's count below zero
+            (e.g. removing an adduct the formula does not contain), mirroring EmpiricalFormula's general
+            support for negative element counts.
+
+      @param count Number of adducts to add (typically the intended charge); negative values remove adducts.
+      @param adduct The adduct added per charge, as an OpenMS formula string (default: "H").
+      @return reference to *this (for chaining)
+      @throw Exception::ParseError if @p adduct cannot be parsed as a valid formula string
+    */
+    EmpiricalFormula& addChargeAdduct(Int count = 1, const std::string& adduct = "H");
+
     /// returns the formula as a string (charges are not included)
-    String toString() const;
+    std::string toString() const;
 
     /// returns the formula as a map (charges are not included)
     std::map<std::string, int> toMap() const;
@@ -264,7 +326,7 @@ public:
     /// returns true if the formulas differ in elements composition
     bool operator!=(const EmpiricalFormula& rhs) const;
 
-    /// less operator
+    /// less operator: by number of elements, then charge, then the elements and their counts (elements ordered by atomic number, see begin())
     bool operator<(const EmpiricalFormula& rhs) const;
 
     //@}
@@ -273,6 +335,9 @@ public:
     friend OPENMS_DLLAPI std::ostream& operator<<(std::ostream& os, const EmpiricalFormula& formula);
 
     /** @name Iterators
+
+      The elements are visited in order of atomic number; an element comes before its isotopes ("C", "(12)C", "(13)C").
+      The order does not depend on the addresses of the Element objects.
     */
     //@{
     inline ConstIterator begin() const { return formula_.begin(); }
@@ -304,10 +369,61 @@ protected:
 
     Int charge_;
 
-    Int parseFormula_(std::map<const Element*, SignedSize>& ef, const String& formula) const;
+    Int parseFormula_(MapType_& ef, const std::string& formula) const;
 
   };
 
   OPENMS_DLLAPI std::ostream& operator<<(std::ostream& os, const EmpiricalFormula& formula);
 
 } // namespace OpenMS
+
+// Hash function specialization for EmpiricalFormula
+// Placed in std namespace to allow use with std::unordered_map/set
+namespace std
+{
+  /**
+   * @brief Hash function for OpenMS::EmpiricalFormula.
+   *
+   * Computes a hash based on element symbols and their counts,
+   * plus the charge. The hash is consistent with operator==.
+   *
+   * Design decisions:
+   * - Uses element symbols (not pointers) to distinguish isotopes like (13)C vs C
+   * - Sorts elements by symbol for reproducible hash across runs
+   * - FNV-1a based combining for good distribution
+   *
+   * @note Hash is reproducible across process runs on the same platform.
+   */
+  template<>
+  struct hash<OpenMS::EmpiricalFormula>
+  {
+    std::size_t operator()(const OpenMS::EmpiricalFormula& ef) const noexcept
+    {
+      // Collect elements with symbols for deterministic ordering
+      // (map iteration order depends on pointer addresses which vary across runs)
+      // Use symbols instead of atomic numbers to distinguish isotopes like (13)C vs C
+      // Typical formulas have only 4-6 elements, so no need to reserve
+      std::vector<std::pair<std::string, OpenMS::SignedSize>> elements;
+      for (const auto& [element_ptr, count] : ef)
+      {
+        elements.emplace_back(element_ptr->getSymbol(), count);
+      }
+
+      // Sort by symbol for reproducible hash
+      std::sort(elements.begin(), elements.end());
+
+      // Hash in sorted order
+      std::size_t seed = 0;
+      for (const auto& [symbol, count] : elements)
+      {
+        OpenMS::hash_combine(seed, OpenMS::fnv1a_hash_string(symbol));
+        OpenMS::hash_combine(seed, OpenMS::hash_int(count));
+      }
+
+      // Hash the charge
+      OpenMS::hash_combine(seed, OpenMS::hash_int(ef.getCharge()));
+
+      return seed;
+    }
+  };
+} // namespace std

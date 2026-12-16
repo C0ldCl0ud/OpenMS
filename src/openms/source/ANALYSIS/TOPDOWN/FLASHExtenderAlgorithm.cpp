@@ -11,6 +11,7 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/ProteoformDatabase.h>
 #include <OpenMS/CHEMISTRY/ModificationsDB.h>
 #include <OpenMS/CHEMISTRY/ResidueDB.h>
+#include <algorithm>
 #include <fstream>
 #include <mutex>
 #ifdef _OPENMP
@@ -77,28 +78,54 @@ namespace OpenMS
   {
     defaults_.setValue("fixed_mod", std::vector<std::string> {""}, "Specifies the fixed modifications.");
 
-    defaults_.setValue("max_blind_mod_count", 2, "Maximum number of blind modifications per proteoform.");
+    defaults_.setValue("max_blind_mod_count", 2, "Maximum number of blind modifications per proteoform. Each further blind modification "
+                       "costs one more penalty than the one before: the k-th of a proteoform costs k times the penalty of a blind mass "
+                       "shift, so every further shift needs more matched masses. The shifts are numbered from the N-terminus when an "
+                       "N-terminal and a C-terminal path are paired (no precursor mass), along the path otherwise.");
     defaults_.setValue("max_mod_mass", 500.0, "Maximum absolute mass of blind modifications.");
 
     defaults_.setValue("var_mod", std::vector<std::string> {}, "Variable modifications, by name as in Unimod/PSI-MOD (e.g. 'Oxidation (M)', "
                        "'Acetyl (N-term)', 'Phospho (S)'). Searched with their own count, independently of blind modifications; both can occur "
                        "in one proteoform.");
     defaults_.setValue("var_mod_file", "", "Variable modifications in TopPIC's format, one per line: name,mass,residues,position,unimod "
-                       "(residues: one-letter codes or *; position: any, N-term or C-term; # starts a comment). Added to var_mod.");
+                       "(residues: one-letter codes or *; position: any, N-term or C-term; # starts a comment). Added to var_mod. A residue field "
+                       "of the same letter twice (e.g. CC) is one modification that spans two residues of that kind: its mass is the whole "
+                       "change of both, and it costs one variable modification penalty and one count of max_var_mod_count. It is placed only "
+                       "where both residues lie in the same stretch between two matched masses of the path, and it is reported as one shift "
+                       "over that range. Needs two such residues in the proteoform; two bonds are two such modifications (two counts, four "
+                       "residues). A lone half is never placed, unlike a one-residue modification such as 'Dehydro (C)' in var_mod, which "
+                       "can sit on any single Cys. For disulfide bonds without known positions, the line: Disulfide,-2.01565,CC,any");
     defaults_.setValue("max_var_mod_count", 3, "Maximum number of variable modifications per proteoform (used only when variable modifications "
                        "are given).");
     defaults_.setMinInt("max_var_mod_count", 0);
     defaults_.setValue("var_mod_penalty", std::vector<int> {},
-                       "Score penalty of each variable modification, in the order given (var_mod, then var_mod_file); missing or lower: 2. "
-                       "FLASHTnT raises it for modifications its decoy PrSMs use about as often as its target PrSMs.");
+                       "Score penalty of each variable modification, in the order given (var_mod, then var_mod_file); missing or lower: 2 "
+                       "(a blind modification costs 19).");
     defaults_.addTag("var_mod_penalty", "advanced");
 
     defaults_.setValue("cleavage_weight", 5.0, "Weight of the backbone cleavage propensity: a matched fragment mass adds round(weight x (w_before + "
                        "w_after)) to the path score (at most +-4), where w is log2(cleavage rate / mean) of the residues before and after the bond "
                        "for its series (b/y or c/z). 0 switches it off.");
     defaults_.setMinFloat("cleavage_weight", 0.0);
+    defaults_.setValue("extension_score", "points",
+                       "The unit of the extension score (trial). points: a matched mass adds round(8 x Qscore) (+1 per further ion type at "
+                       "the bond), the cleavage propensity adds round(cleavage_weight x log2 ratio) within +-4, a terminal truncation "
+                       "costs 19, a blind mass shift 19 (28 if it is no Unimod mass) times its number in the proteoform, a variable modification 2. loglr: log10 likelihood "
+                       "ratios, kept in thirds of a log10 unit. A matched mass of Qscore Q and tolerance half-width w adds "
+                       "log10((Q + (1 - Q) p) / p), p = min(1, 2 w T / 111.05) (T: the ion types of its side; 111.05 Da: the mean residue "
+                       "mass, i.e. the density of a protein's residue sums); every ion type at a bond adds its own. The cleavage "
+                       "propensity adds log10 of its ratio (no cap; cleavage_weight only switches it off at 0). Penalties are log10 of the "
+                       "hypotheses opened: a truncation log10(L) (L: protein length); a blind shift log10(L x max_mod_mass / w), or "
+                       "log10(L x the number of Unimod masses within max_mod_mass) if it is one of them; a variable modification "
+                       "log10(its sites in the protein x the variable modifications given) (protein N-terminal acetylation 0).");
+    defaults_.setValidStrings("extension_score", {"points", "loglr"});
+    defaults_.addTag("extension_score", "advanced");
     defaults_.setValue("cleavage_table", "", "Cleavage propensities replacing the built-in ones, one per line: series (by or cz), before or after, "
-                       "residue, log2(rate / mean). Built-in: b/y from HCD E. coli lysates, c/z from ECD native proteins.");
+                       "residue, log2(rate / mean). Built-in: b/y from HCD E. coli lysates, c/z from AI-ETD E. coli lysate fractions (with "
+                       "cleavage_native: from ECD native proteins).");
+    defaults_.setValue("cleavage_native", "false", "Use the built-in c/z cleavage propensities of native proteins (ECD) instead of those of "
+                       "denatured proteins (ETD). FLASHTnT sets it with -native.");
+    defaults_.setValidStrings("cleavage_native", {"true", "false"});
 
     defaults_.setValue("ion_type", std::vector<std::string> {"b", "y"}, "Specifies ion types to consider");
     defaults_.setValidStrings("ion_type", {"b", "c", "a", "y", "z", "x", "zp1", "zp2"});
@@ -117,6 +144,7 @@ namespace OpenMS
     skip_precursor_inference_ = param_.getValue("skip_precursor_inference") == "true";
     loadVariableModifications_();
     cleavage_weight_ = param_.getValue("cleavage_weight");
+    loglr_ = param_.getValue("extension_score").toString() == "loglr";
     loadCleavageTables_();
 
     // the candidate blind modifications: those of ModificationsDB within max_mod_mass_, built once per process for a max_mod_mass_ and
@@ -133,7 +161,7 @@ namespace OpenMS
       if (it == cache.end())
       {
         std::map<double, std::vector<ResidueModification>> mod_map;
-        std::vector<String> mod_strs;
+        std::vector<std::string> mod_strs;
         inst->getAllSearchModifications(mod_strs);
         for (const auto & mod_str : mod_strs)
         {
@@ -158,13 +186,25 @@ namespace OpenMS
   void FLASHExtenderAlgorithm::loadCleavageTables_()
   {
     // log2(cleavage rate / mean) of the residue before / after a bond, A C D E F G H I K L M N P Q R S T V W Y.
-    // b/y: Eclip_1476/1479/1480 (HCD), 4592 unmodified PrSMs at 1% FDR, 618,683 bonds; the three runs agree (r >= 0.986).
-    // c/z: ECD native proteins (NIST mAb, Infliximab, AQPZ, DLDH, OMPA/OMPF/G3P1), 49 PrSMs, 18,005 bonds, shrunk with 600 pseudo-bonds.
+    // b/y: Eclip_1476/1479/1480 (HCD), 4592 unmodified PrSMs at 1% FDR, 618,683 bonds; the three runs agree (r >= 0.986). The same table
+    // learned on other laboratories' HCD data (PXD007273 CZE on a Q Exactive, PXD068962 native E. coli proteome on a UHMR; 4436 PrSMs)
+    // agrees (r 0.88 before, 0.84 after the bond) and gives the same identifications on the three lysates (5150 vs 5108 proteoforms,
+    // 1007 vs 1009 proteins), so it is kept.
+    // c/z, denatured (default): PXD012247 (E. coli, AI-ETD, 14 SEC fractions; FLASHTnT c z), 7236 unmodified PrSMs, 780,096 bonds. It shows
+    // the known ETD chemistry (no c/z fragments N-terminal to proline: -4.51 after the bond), which the native ECD table did not (-0.45).
+    // Learned on the odd fractions, it gave 2349 instead of 2264 proteoforms on the even ones (+3.8 %, the same 288 proteins).
+    // c/z, native (cleavage_native): ECD native proteins (NIST mAb, Infliximab, AQPZ, DLDH, OMPA/OMPF/G3P1), 49 PrSMs, 18,005 bonds, shrunk
+    // with 600 pseudo-bonds. The denatured table lost an expected protein of the native test spectra (34 -> 33 of 43; NIST heavy chain).
     static const char aa[] = "ACDEFGHIKLMNPQRSTVWY";
     static const double by_before[] = {+0.04, -0.90, +0.63, +0.51, -0.25, -0.79, +0.14, +0.33, -0.18, +0.07, -0.56, -0.05, -1.13, +0.13, -1.61, -0.12, -0.07, +0.48, -0.08, -0.23};
     static const double by_after[] = {+0.06, -0.26, -0.07, -0.07, -0.08, -0.05, -0.10, +0.22, -0.42, +0.02, -0.49, +0.01, +0.80, +0.11, -2.09, +0.36, +0.14, +0.25, -0.15, -0.18};
-    static const double cz_before[] = {-0.24, +0.22, +0.19, -0.28, +0.10, +0.31, +0.19, -0.18, -0.19, -0.27, -0.29, -0.22, -0.04, +0.14, -0.39, +0.53, +0.14, +0.07, -0.20, -0.11};
-    static const double cz_after[] = {-0.24, -0.03, -0.06, -0.30, +0.30, +0.18, +0.09, -0.12, +0.13, -0.24, -0.23, -0.02, -0.45, +0.14, -0.30, +0.49, +0.29, -0.04, -0.05, +0.04};
+    static const double cz_before_denatured[] = {-0.40, -1.15, -0.12, +0.51, +0.05, -0.11, +0.69, -0.21, +0.22, -0.35, -0.29, -0.11, -0.56, +0.47, +0.45, +0.10, +0.10, -0.30, +0.07, +0.04};
+    static const double cz_after_denatured[] = {-0.21, -0.91, +0.30, +0.27, -0.19, -0.29, +0.43, -0.76, +0.17, +0.10, +0.10, +0.31, -4.51, +0.43, +0.48, +0.39, +0.23, -0.69, -0.27, +0.02};
+    static const double cz_before_native[] = {-0.24, +0.22, +0.19, -0.28, +0.10, +0.31, +0.19, -0.18, -0.19, -0.27, -0.29, -0.22, -0.04, +0.14, -0.39, +0.53, +0.14, +0.07, -0.20, -0.11};
+    static const double cz_after_native[] = {-0.24, -0.03, -0.06, -0.30, +0.30, +0.18, +0.09, -0.12, +0.13, -0.24, -0.23, -0.02, -0.45, +0.14, -0.30, +0.49, +0.29, -0.04, -0.05, +0.04};
+    const bool native = param_.getValue("cleavage_native").toString() == "true";
+    const double* cz_before = native ? cz_before_native : cz_before_denatured;
+    const double* cz_after = native ? cz_after_native : cz_after_denatured;
     for (int s = 0; s < 2; s++)
     {
       for (int r = 0; r < 26; r++) cleavage_before_[s][r] = cleavage_after_[s][r] = 0;
@@ -177,21 +217,21 @@ namespace OpenMS
       cleavage_before_[1][r] = cz_before[i];
       cleavage_after_[1][r] = cz_after[i];
     }
-    const String file = param_.getValue("cleavage_table").toString();
+    const std::string file = param_.getValue("cleavage_table").toString();
     if (file.empty()) return;
     std::ifstream in(file);
     if (! in.good()) throw Exception::FileNotFound(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, file);
-    String line;
+    std::string line;
     while (std::getline(in, line))
     {
-      line.trim();
-      if (line.empty() || line.hasPrefix("#")) continue;
-      std::vector<String> f;
-      line.split('\t', f);
+      StringUtils::trim(line);
+      if (line.empty() || StringUtils::hasPrefix(line, "#")) continue;
+      std::vector<std::string> f;
+      StringUtils::split(line, '\t', f);
       if (f.size() < 4 || f[2].size() != 1 || f[2][0] < 'A' || f[2][0] > 'Z' || (f[0] != "by" && f[0] != "cz") || (f[1] != "before" && f[1] != "after"))
         throw Exception::ParseError(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, line, "expected: by|cz <tab> before|after <tab> residue <tab> log2 ratio");
       const int series = f[0] == "by" ? 0 : 1;
-      (f[1] == "before" ? cleavage_before_ : cleavage_after_)[series][f[2][0] - 'A'] = f[3].toDouble();
+      (f[1] == "before" ? cleavage_before_ : cleavage_after_)[series][f[2][0] - 'A'] = StringUtils::toDouble(f[3]);
     }
   }
 
@@ -203,45 +243,50 @@ namespace OpenMS
 
     for (const auto& name : param_.getValue("var_mod").toStringVector())
     {
-      if (String(name).trim().empty()) continue;
-      const ResidueModification* mod = FLASHHelperClasses::resolveModification(name); // a name or a Unimod accession, with its site
+      std::string spec = StringUtils::trimmed(name);
+      if (spec.empty()) continue;
+      // a name or a Unimod accession, with its site; a modification that Unimod has at any N-terminus only (e.g. Gln->pyro-Glu (N-term Q))
+      // restricted to the protein N-terminus by that site, "Gln->pyro-Glu (Protein N-term Q)", as Acetyl (Protein N-term)
+      bool protein_n_term = false;
+      const ResidueModification* mod = FLASHHelperClasses::resolveVariableModification(spec, protein_n_term);
       VariableModification vm;
       vm.name = mod->getId();
       vm.mass = mod->getDiffMonoMass();
       const char origin = mod->getOrigin();
-      vm.residues = (origin == 'X' || origin == '\0' || origin == '.') ? String("") : String(1, origin);
+      vm.residues = (origin == 'X' || origin == '\0' || origin == '.') ? std::string("") : std::string(1, origin);
       const auto term = mod->getTermSpecificity();
-      vm.position = term == ResidueModification::N_TERM ? 1 : term == ResidueModification::PROTEIN_N_TERM ? 3
+      vm.position = protein_n_term ? 3
+                    : term == ResidueModification::N_TERM ? 1 : term == ResidueModification::PROTEIN_N_TERM ? 3
                     : (term == ResidueModification::C_TERM || term == ResidueModification::PROTEIN_C_TERM) ? 2 : 0;
       vm.unimod = mod->getUniModRecordId();
       var_mod_list_.push_back(vm);
     }
 
-    const String file = param_.getValue("var_mod_file").toString();
+    const std::string file = param_.getValue("var_mod_file").toString();
     if (! file.empty())
     {
       std::ifstream in(file);
       if (! in.good()) throw Exception::FileNotFound(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, file);
-      String line;
+      std::string line;
       while (std::getline(in, line))
       {
-        line.trim();
-        if (line.empty() || line.hasPrefix("#")) continue;
-        std::vector<String> f;
-        line.split(',', f);
+        StringUtils::trim(line);
+        if (line.empty() || StringUtils::hasPrefix(line, "#")) continue;
+        std::vector<std::string> f;
+        StringUtils::split(line, ',', f);
         if (f.size() < 4) throw Exception::ParseError(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, line, "expected name,mass,residues,position[,unimod]");
         VariableModification vm;
-        vm.name = f[0].trim();
-        vm.mass = f[1].toDouble();
-        vm.residues = f[2].trim() == "*" ? String("") : f[2].trim();
+        vm.name = StringUtils::trim(f[0]);
+        vm.mass = StringUtils::toDouble(f[1]);
+        vm.residues = StringUtils::trim(f[2]) == "*" ? std::string("") : StringUtils::trim(f[2]);
         if (vm.residues.size() == 2 && vm.residues[0] == vm.residues[1]) // e.g. CC: a disulfide needs two cysteines
         {
           vm.residues = vm.residues.substr(0, 1);
           vm.sites = 2;
         }
-        const String pos = String(f[3]).trim().toLower();
-        vm.position = pos.hasSubstring("protein n-term") ? 3 : pos.hasSubstring("n-term") ? 1 : pos.hasSubstring("c-term") ? 2 : 0;
-        if (f.size() > 4 && ! f[4].trim().empty()) vm.unimod = f[4].toInt();
+        const std::string pos = StringUtils::toLowered(StringUtils::trimmed(f[3]));
+        vm.position = StringUtils::hasSubstring(pos, "protein n-term") ? 3 : StringUtils::hasSubstring(pos, "n-term") ? 1 : StringUtils::hasSubstring(pos, "c-term") ? 2 : 0;
+        if (f.size() > 4 && ! StringUtils::trim(f[4]).empty()) vm.unimod = StringUtils::toInt32(f[4]);
         var_mod_list_.push_back(vm);
       }
     }
@@ -289,7 +334,7 @@ namespace OpenMS
               [](const VariableModificationCombination& a, const VariableModificationCombination& b) { return a.mass < b.mass || (a.mass == b.mass && a.mods < b.mods); });
   }
 
-  bool FLASHExtenderAlgorithm::combinationFits_(const VariableModificationCombination& combination, const String& seq, int from, int to, int n_site,
+  bool FLASHExtenderAlgorithm::combinationFits_(const VariableModificationCombination& combination, const std::string& seq, int from, int to, int n_site,
                                                 int c_site, const std::uint8_t* occupied) const
   {
     // called in the innermost loop of the extension: no allocation
@@ -341,10 +386,10 @@ namespace OpenMS
     return false;
   }
 
-  String FLASHExtenderAlgorithm::variableModificationNames_(double mass, double tol, const String& seq, int from, int to, int n_site, int c_site,
-                                                            String& accessions, int& site, const std::uint8_t* occupied) const
+  std::string FLASHExtenderAlgorithm::variableModificationNames_(double mass, double tol, const std::string& seq, int from, int to, int n_site, int c_site,
+                                                            std::string& accessions, int& site, double& theoretical_mass, const std::uint8_t* occupied) const
   {
-    String names;
+    std::string names;
     accessions = "";
     site = -1;
     int fitting = 0;
@@ -354,13 +399,14 @@ namespace OpenMS
     for (; iter != var_mod_combinations_.end() && iter->mass <= mass + tol; ++iter)
     {
       if (! combinationFits_(*iter, seq, from, to, n_site, c_site, occupied)) continue;
+      if (fitting == 0 || std::abs(iter->mass - mass) < std::abs(theoretical_mass - mass)) theoretical_mass = iter->mass;
       fitting++;
       last = &*iter;
       for (Size k = 0; k < iter->mods.size(); k++)
       {
         const auto& vm = var_mod_list_[iter->mods[k]];
         names += (k ? "+" : "") + vm.name;
-        accessions += (k ? String("+") : String("")) + (vm.unimod >= 0 ? String(vm.unimod) : String("-"));
+        accessions += (k ? std::string("+") : std::string("")) + (vm.unimod >= 0 ? StringUtils::toStr(vm.unimod) : std::string("-"));
       }
       names += ",";
       accessions += ",";
@@ -384,8 +430,21 @@ namespace OpenMS
     return names;
   }
 
+  bool FLASHExtenderAlgorithm::sameMasses_(const std::vector<std::pair<int, int>>& ranges, const std::vector<int>& sources, int a, int b)
+  {
+    if (a <= 0 || b <= 0 || a >= (int)ranges.size() || b >= (int)ranges.size() || a == b) return false;
+    std::vector<int> sa, sb;
+    for (int k = ranges[a].first; k <= ranges[a].second; k++) sa.push_back(sources[k]);
+    for (int k = ranges[b].first; k <= ranges[b].second; k++) sb.push_back(sources[k]);
+    std::sort(sa.begin(), sa.end());
+    sa.erase(std::unique(sa.begin(), sa.end()), sa.end());
+    std::sort(sb.begin(), sb.end());
+    sb.erase(std::unique(sb.begin(), sb.end()), sb.end());
+    return sa.size() > 1 && sa == sb;
+  }
+
   int FLASHExtenderAlgorithm::shiftRangeEnd_(const MSSpectrum& node_spec, const MSSpectrum& tol_spec, const std::vector<double>& pro_masses, int pre_node,
-                                             int pre_pro, int node, int pro, double mass_shift) const
+                                             int pre_pro, int node, int pro, double mass_shift, const std::vector<char>* skip) const
   {
     // A mass between the two nodes that matches protein index pi with the whole shift puts the shift on residues before pi; the smallest
     // such pi ends the range. Called on DAG edges (the innermost loop of the extension): per mass in between, the candidate indices are
@@ -394,6 +453,7 @@ namespace OpenMS
     int end = pro;
     for (int ni = pre_node + 1; ni < node && end > pre_pro + 1; ni++)
     {
+      if (skip != nullptr && ni < (int)skip->size() && (*skip)[ni]) continue;
       const double nm = node_spec[ni].getMZ();
       const double margin = tol_spec[ni].getIntensity();
       const auto last = pro_masses.begin() + end; // only indices below the current end can end the range earlier
@@ -656,7 +716,7 @@ namespace OpenMS
 
     auto seq = hit.getSequence();
 
-    if (mode == 0) seq = seq.reverse();
+    if (mode == 0) seq = StringUtils::reverse(seq);
     if (fixed == nullptr || fixed->empty())
     {
       for (const auto& aa : seq)
@@ -727,18 +787,16 @@ namespace OpenMS
 
 
   int FLASHExtenderAlgorithm::getBestMassShift_(const std::vector<int>& spec_vec,
-                                                const std::unordered_set<int>& pro_vec)
+                                                const std::vector<int>& pros)
   {
     int ret = 0;
     int match_cntr = 0;
-    if (spec_vec.empty() || pro_vec.empty()) return ret;
+    if (spec_vec.empty() || pros.empty()) return ret;
 
     // counts per integer shift in a reused array instead of a hash map; the visiting order (and so the winner among equal counts) is
     // unchanged
     const auto [smin, smax] = std::minmax_element(spec_vec.begin(), spec_vec.end());
-    // the set in its own iteration order, contiguous for the double loop below
-    static thread_local std::vector<int> pros;
-    pros.assign(pro_vec.begin(), pro_vec.end());
+    // the masses in the iteration order of their set (see run), contiguous for the double loop below
     int pmin = pros.front(), pmax = pmin;
     for (int p : pros)
     {
@@ -770,14 +828,14 @@ namespace OpenMS
   }
 
 
-  void FLASHExtenderAlgorithm::keepFixedConsistentPlacements_(const String& seq, const FLASHHelperClasses::Tag& tag,
+  void FLASHExtenderAlgorithm::keepFixedConsistentPlacements_(const std::string& seq, const FLASHHelperClasses::Tag& tag,
                                                               const std::vector<std::pair<int, double>>& fixed, std::vector<int>& positions) const
   {
     // A tag is placed by its letters. On an entry with fixed modifications, its masses must also span the residues it is placed on, the
     // fixed masses included: a de novo tag (residue masses only) is not placed across a fixed residue, and a ladder or gapped tag built
     // across one (residue sums with the fixed masses) not where the same letters carry none. The span of the masses is within the sum of
     // their tolerances of the residues' (the steps of a tag telescope); fixed masses are about 1 Da or more.
-    const String& tag_seq = tag.getUppercaseSequence();
+    const std::string& tag_seq = tag.getUppercaseSequence();
     const int length = (int)tag_seq.size();
     const bool lower_case = std::any_of(tag.getSequence().begin(), tag.getSequence().end(), ::islower);
     auto masses = tag.getMzs();
@@ -816,6 +874,18 @@ namespace OpenMS
     positions.swap(kept);
   }
 
+  int FLASHExtenderAlgorithm::truncationPenalty_(Size length) const
+  {
+    return loglr_ ? (int)std::lround(loglr_points_ * std::log10((double)std::max(length, (Size)1))) : truncation_penalty;
+  }
+
+  int FLASHExtenderAlgorithm::blindPenalty_(Size length, double tol, bool unimod) const
+  {
+    if (! loglr_) return truncation_penalty + (unimod ? 0 : multi_ion_score + FLASHTaggerAlgorithm::max_node_score);
+    const double shifts = unimod ? (double)std::max(blind_mod_masses_.size(), (Size)1) : std::max(1.0, max_mod_mass_ / std::max(tol, 1e-6));
+    return (int)std::lround(loglr_points_ * std::log10((double)std::max(length, (Size)1) * shifts));
+  }
+
   void FLASHExtenderAlgorithm::updateHitInformation_(const DeconvolvedSpectrum& dspec, HitInformation& hi, double max_mass)
   {
     // 0 for suffix 1 for prefix 2 for suffix and prefix if precursor mass is available
@@ -845,6 +915,14 @@ namespace OpenMS
       };
       std::vector<Node> nodes;
       nodes.reserve(dspec.size() * ion_types_str_.size() + 1);
+      // the score of a matched mass: round(8 x Qscore), or with loglr the log10 likelihood ratio of a mass of Qscore Q meeting one of the
+      // residue sums of the ion types of its side within its tolerance (see extension_score)
+      auto nodeScore = [this](const PeakGroup& pg, double tol, Size types) {
+        if (! loglr_) return (float)std::max(1, FLASHTaggerAlgorithm::getNodeScore(pg));
+        const double p = std::min(1.0, 2 * tol * (double)std::max(types, (Size)1) / loglr_residue_mass_);
+        const double q = std::min(1.0, std::max(0.0, (double)pg.getQscore()));
+        return (float)std::max(1.0, std::round(loglr_points_ * std::log10((q + (1 - q) * p) / p)));
+      };
 
       for (Size source = 0; source < dspec.size(); source++)
       {
@@ -859,7 +937,7 @@ namespace OpenMS
         {
           double mass = pg.getMonoMass() - shifts[si];
           if (mass <= 0 || mass > max_mass + 1) continue;
-          nodes.push_back({mass, (float)std::max(1, FLASHTaggerAlgorithm::getNodeScore(pg)), tol_ * pg.getMonoMass(), series[si], (int)source});
+          nodes.push_back({mass, nodeScore(pg, tol_ * pg.getMonoMass(), shifts.size()), tol_ * pg.getMonoMass(), series[si], (int)source});
         }
 
         if (hi.mode_ == 2 && hi.calculated_precursor_mass_ > 0)
@@ -870,8 +948,8 @@ namespace OpenMS
             if (mass <= 0 || mass >= proteoform_mass - i2f_mass) continue;
             double prefix_mass = proteoform_mass - i2f_mass - mass;
             // the converted mass carries the error of the precursor mass as well as that of the fragment mass (both at the input tolerance)
-            nodes.push_back({prefix_mass, (float)std::max(1, FLASHTaggerAlgorithm::getNodeScore(pg)), tol_ * (pg.getMonoMass() + proteoform_mass),
-                             suffix_series_[si], (int)source});
+            nodes.push_back({prefix_mass, nodeScore(pg, tol_ * (pg.getMonoMass() + proteoform_mass), suffix_shifts_.size()),
+                             tol_ * (pg.getMonoMass() + proteoform_mass), suffix_series_[si], (int)source});
           }
         }
       }
@@ -894,9 +972,10 @@ namespace OpenMS
       t_node_spec.emplace_back(0, 0);
       t_tol_spec.emplace_back(0, 0);
       t_series.push_back(-1);
-      // with report_matched_masses_: per node, the masses k merged into it, [first, last] (a merge only joins consecutive masses)
+      // per node, the masses k merged into it, [first, last] (a merge only joins consecutive masses)
       std::vector<std::pair<int, int>> t_ranges;
-      if (report_matched_masses_) t_ranges.emplace_back(0, -1);
+      t_ranges.reserve(node_spec.size() + 1);
+      t_ranges.emplace_back(0, -1);
       float overlapped_score = 0;
 
       for (Size k = 0; k < node_spec.size(); k++)
@@ -924,13 +1003,10 @@ namespace OpenMS
             t_node_spec.pop_back();
             t_tol_spec.pop_back();
             t_series.pop_back();
-            if (report_matched_masses_)
-            {
-              range_first = t_ranges.back().first;
-              t_ranges.pop_back();
-            }
+            range_first = t_ranges.back().first;
+            t_ranges.pop_back();
           }
-          score = multi_ion_score + std::max(prev_score, score);
+          score = loglr_ ? prev_score + score : multi_ion_score + std::max(prev_score, score); // loglr: every mass adds its own ratio
           // score = suffix_prefix == prev_suffix_prefix ? multi_ion_score + std::max(prev_score, score) : multi_ion_score + prev_score + score;
           overlapped_score += score;
         }
@@ -940,7 +1016,7 @@ namespace OpenMS
         t_node_spec.emplace_back(mass, score);
         t_tol_spec.emplace_back(mass, margin);
         t_series.push_back(series);
-        if (report_matched_masses_) t_ranges.emplace_back(range_first, (int)k);
+        t_ranges.emplace_back(range_first, (int)k);
       }
 
       if (max_score < overlapped_score - multi_ion_score)
@@ -948,14 +1024,11 @@ namespace OpenMS
         hi.node_spec_map_[hi.mode_] = t_node_spec;
         hi.tol_spec_map_[hi.mode_] = t_tol_spec;
         hi.node_series_map_[hi.mode_] = t_series;
-        if (report_matched_masses_)
-        {
-          auto& sources = hi.node_source_map_[hi.mode_];
-          sources.clear();
-          sources.reserve(nodes.size());
-          for (const auto& n : nodes) sources.push_back(n.source);
-          hi.node_range_map_[hi.mode_] = t_ranges;
-        }
+        auto& sources = hi.node_source_map_[hi.mode_];
+        sources.clear();
+        sources.reserve(nodes.size());
+        for (const auto& n : nodes) sources.push_back(n.source);
+        hi.node_range_map_[hi.mode_] = t_ranges;
         max_score = overlapped_score;
         max_proteoform_mass = proteoform_mass;
       }
@@ -969,7 +1042,7 @@ namespace OpenMS
       hi.node_spec_map_[hi.mode_].emplace_back(hi.calculated_precursor_mass_ - i2f_mass, 1);
       hi.tol_spec_map_[hi.mode_].emplace_back(hi.calculated_precursor_mass_ - i2f_mass, tol_ * hi.calculated_precursor_mass_);
       hi.node_series_map_[hi.mode_].push_back(-1);
-      if (report_matched_masses_) hi.node_range_map_[hi.mode_].emplace_back(0, -1); // the precursor node: no mass
+      hi.node_range_map_[hi.mode_].emplace_back(0, -1); // the precursor node: no mass
     }
   }
 
@@ -978,12 +1051,13 @@ namespace OpenMS
                                     const std::vector<FLASHHelperClasses::Tag>& matched_tags,
                                     std::vector<std::pair<bool, std::vector<int>>>& tag_positions,
                                     std::map<int, std::vector<Size>>& all_paths_per_mode,
-                                    int max_mod_cntr_for_last_mode, int alternative, int& alternatives) // per hit
+                                    int max_mod_cntr_for_last_mode, int alternative, int& alternatives,
+                                    int* alternatives_in_margin, bool within_margin_only) // per hit
   {
     alternatives = 0;
     std::vector<std::vector<int>> tag_edges(4); // pro start end indices and node start end indices
     std::set<Size> sinks;
-    std::set<String> upper_case_seqs;
+    std::set<std::string> upper_case_seqs;
 
     for (const auto& tag : matched_tags)
     {
@@ -1005,7 +1079,7 @@ namespace OpenMS
     hi.cur_pro_masses_ = &pro_masses;
     hi.cur_tol_spec_ = &hi.tol_spec_map_[hi.mode_];
     hi.cur_oriented_seq_ = hit.getSequence();
-    if (hi.mode_ == 0) hi.cur_oriented_seq_.reverse();
+    if (hi.mode_ == 0) StringUtils::reverse(hi.cur_oriented_seq_);
     hi.cur_node_series_ = &hi.node_series_map_[hi.mode_];
     hi.cur_occupied_.clear();
     if (hi.occupancy_ != nullptr)
@@ -1048,7 +1122,7 @@ namespace OpenMS
     }
     {
       // weight of a matched mass at protein index k (the bond after k residues in this mode's orientation)
-      const String& os = hi.cur_oriented_seq_;
+      const std::string& os = hi.cur_oriented_seq_;
       const int L = (int)os.size();
       for (int sr = 0; sr < 2; sr++)
       {
@@ -1061,7 +1135,24 @@ namespace OpenMS
           const char after = hi.mode_ == 0 ? os[k - 1] : os[k];
           if (before < 'A' || before > 'Z' || after < 'A' || after > 'Z') continue;
           const double v = cleavage_weight_ * (cleavage_before_[sr][before - 'A'] + cleavage_after_[sr][after - 'A']);
-          w[k] = std::max(-4, std::min(4, (int)std::lround(v)));
+          w[k] = loglr_ ? (int)std::lround(loglr_points_ * std::log10(2.0) * v / cleavage_weight_) : std::max(-4, std::min(4, (int)std::lround(v)));
+        }
+      }
+      // loglr: a variable modification costs log10(its sites in this protein x the variable modifications given)
+      hi.cur_var_penalty_.assign(var_mod_list_.size(), 0);
+      if (loglr_)
+      {
+        for (Size i = 0; i < var_mod_list_.size(); i++)
+        {
+          const auto& vm = var_mod_list_[i];
+          if (var_mod_penalties_[i] == 0) continue; // protein N-terminal acetylation
+          Size sites = 1;
+          if (vm.position == 0)
+          {
+            sites = vm.residues.empty() || vm.residues == "*" ? (Size)L
+                                                              : (Size)std::count_if(os.begin(), os.end(), [&vm](char c) { return vm.residues.find(c) != std::string::npos; });
+          }
+          hi.cur_var_penalty_[i] = (int)std::lround(loglr_points_ * std::log10((double)std::max(sites, (Size)1) * (double)var_mod_list_.size()));
         }
       }
     }
@@ -1069,7 +1160,7 @@ namespace OpenMS
                                       * (1 + max_path_score_ - min_path_score_));
 
     bool tag_found = false;
-    const String& seq = hit.getSequence();
+    const std::string& seq = hit.getSequence();
 
     for (Size t = 0; t < matched_tags.size(); t++)
     {
@@ -1221,8 +1312,45 @@ namespace OpenMS
     }
     std::vector<std::vector<std::vector<Size>>> paths(max_blind_mod_cntr_ + 1, std::vector<std::vector<Size>>());
     // with path alternatives, also the paths within the margin of the best score (setPathAlternatives)
-    const int margin = max_path_alternatives_ > 0 ? path_alternative_margin_ : 0;
+    // loglr: the margin is the penalty of one blind shift of this protein (that of a Unimod mass, which does not depend on the tolerance)
+    const int alternative_margin = loglr_ ? blindPenalty_(pro_masses.size(), 0, true) : path_alternative_margin_;
+    const int margin = max_path_alternatives_ > 0 ? alternative_margin : 0;
 
+    if (alternative_raw_only_ || alternative_groups_ || alternative_no_window_)
+    {
+      // no margin: per number of blind shifts, the sinks in the order of their score, one score at a time, until the paths hold more
+      // distinct proteoforms (protein length, modification mass within 0.05 Da) than alternatives are asked for
+      std::vector<std::vector<Size>> mod_sinks(max_blind_mod_cntr_ + 1);
+      for (Size sink : sinks)
+      {
+        if (sink == src) continue;
+        if (hi.calculated_precursor_mass_ > 0 && getNodeIndex_(sink, pro_masses.size()) < (int)node_spec.size() - 1) continue;
+        mod_sinks[getBlindModNumber_(sink)].push_back(sink);
+      }
+      for (int num_mod = 0; num_mod <= max_blind_mod_cntr_; num_mod++)
+      {
+        auto& ms = mod_sinks[num_mod];
+        std::stable_sort(ms.begin(), ms.end(), [this](Size a, Size b) { return getScore_(a) > getScore_(b); });
+        std::vector<std::pair<int, double>> distinct; // (length, modification mass)
+        Size counted = 0;
+        for (Size k = 0; k < ms.size();)
+        {
+          Size e = k;
+          while (e < ms.size() && getScore_(ms[e]) == getScore_(ms[k])) e++;
+          for (; k < e; k++) hi.dag_.findAllPaths(ms[k], src, paths[num_mod], 0);
+          for (; counted < paths[num_mod].size(); counted++)
+          {
+            const auto& path = paths[num_mod][counted];
+            const double mod_mass = num_mod == 0 ? 0 : std::abs(getSpecMassSpan_(path, node_spec, pro_masses.size()) - getProteinMassSpan_(path, pro_masses));
+            const int length = getProteinLength_(path, pro_masses);
+            if (std::none_of(distinct.begin(), distinct.end(), [&](const std::pair<int, double>& d) { return d.first == length && std::abs(d.second - mod_mass) < 0.05; }))
+              distinct.emplace_back(length, mod_mass);
+          }
+          if ((int)distinct.size() > max_path_alternatives_) break;
+        }
+      }
+    }
+    else
     for (Size sink : sinks)
     {
       int num_mod = getBlindModNumber_(sink);
@@ -1271,13 +1399,18 @@ namespace OpenMS
         if (max_path_alternatives_ == 0) break;
       }
       alternatives = std::max(alternatives, (int)distinct.size());
-      all_paths_per_mode[num_mod] = mod_paths[ranked[distinct[std::min((Size)std::max(0, alternative), distinct.size() - 1)]].index];
+      // the distinct paths within the margin of the best one (the first ones: the paths are in the order of their score)
+      Size within = 0;
+      for (Size d : distinct) within += ranked[d].score >= ranked[distinct[0]].score - alternative_margin ? 1 : 0;
+      if (alternatives_in_margin != nullptr) *alternatives_in_margin = std::max(*alternatives_in_margin, (int)within);
+      const Size choices = within_margin_only ? std::max(within, (Size)1) : distinct.size();
+      all_paths_per_mode[num_mod] = mod_paths[ranked[distinct[std::min((Size)std::max(0, alternative), choices - 1)]].index];
     }
   }
 
   void FLASHExtenderAlgorithm::run(std::vector<ProteinHit>& hits,
-                                   const DeconvolvedSpectrum& dspec, const std::vector<int>& spec_vec, const std::vector<std::unordered_set<int>>& vec_pro,
-                                   const std::vector<std::unordered_set<int>>& rev_vec_pro, const std::vector<FLASHHelperClasses::Tag>& tags, double ppm, bool multiple_hits_per_spec)
+                                   const DeconvolvedSpectrum& dspec, const std::vector<int>& spec_vec, const std::vector<std::vector<int>>& vec_pro,
+                                   const std::vector<std::vector<int>>& rev_vec_pro, const std::vector<FLASHHelperClasses::Tag>& tags, double ppm, bool multiple_hits_per_spec)
   {
     if (hits.empty()) return;
     //mod->getTermSpecificity() == ResidueModification::PROTEIN_N_TERM
@@ -1325,12 +1458,14 @@ namespace OpenMS
     const UInt mi_end_position = registry.registerName("EndPosition");
     const UInt mi_given_mass = registry.registerName("GivenMass");
     const UInt mi_mass = registry.registerName("Mass");
+    const UInt mi_theoretical_mass = registry.registerName("TheoreticalMass");
     const UInt mi_rt = registry.registerName("RT");
     const UInt mi_num_mass = registry.registerName("NumMass");
     const UInt mi_precursor_score = registry.registerName("PrecursorScore");
     const UInt mi_precursor_snr = registry.registerName("PrecursorSNR");
     const UInt mi_mass_by_fragments = registry.registerName("ProteoformMassByFragmentMass");
     const UInt mi_matched_mass_indices = registry.registerName("MatchedMassIndices");
+    const UInt mi_matched_mass_values = registry.registerName("MatchedMassValues");
 
     startProgress(0, (int)hits.size(), "running FLASHExtender ...");
     std::vector<std::pair<int, ProteinHit>> found; // (candidate index, proteoform hit)
@@ -1340,21 +1475,33 @@ namespace OpenMS
     for (const auto& pg : dspec) sorted_masses.push_back(pg.getMonoMass());
     std::sort(sorted_masses.begin(), sorted_masses.end());
 
-  #pragma omp parallel for default(none) schedule(dynamic) if (! omp_in_parallel()) shared(hits, tags, dspec, multiple_hits_per_spec, i2f_mass, c13_spacing, spec_vec, sorted_masses, vec_pro, rev_vec_pro, std::cout, found, mi_tag_indices, mi_fasta_index, mi_modification_ids, mi_modification_accs, mi_modifications, mi_modification_starts, mi_modification_ends, mi_blind_mod_count, mi_variable_modifications, mi_modification_variable, mi_matched_aa, mi_start_position, mi_end_position, mi_given_mass, mi_mass, mi_rt, mi_num_mass, mi_precursor_score, mi_precursor_snr, mi_mass_by_fragments, mi_matched_mass_indices)
+  #pragma omp parallel for default(none) schedule(dynamic) if (! omp_in_parallel()) shared(hits, tags, dspec, multiple_hits_per_spec, i2f_mass, c13_spacing, spec_vec, sorted_masses, vec_pro, rev_vec_pro, std::cout, found, mi_tag_indices, mi_fasta_index, mi_modification_ids, mi_modification_accs, mi_modifications, mi_modification_starts, mi_modification_ends, mi_blind_mod_count, mi_variable_modifications, mi_modification_variable, mi_matched_aa, mi_start_position, mi_end_position, mi_given_mass, mi_mass, mi_theoretical_mass, mi_rt, mi_num_mass, mi_precursor_score, mi_precursor_snr, mi_mass_by_fragments, mi_matched_mass_indices, mi_matched_mass_values)
     for (int i = 0; i < ((int)hits.size()); i++)
     {
       nextProgress();
       // the candidate's hit (variant 0: the first-ranked path in every mode) and, with path alternatives, its hits with the next-ranked
       // distinct proteoforms of one mode (setPathAlternatives): the one of the best extension score + alternative_scorer_ is kept
-      std::vector<std::pair<int, int>> variants {{-1, 0}}; // (mode, rank)
-      int mode_alternatives[3] = {0, 0, 0};
+      struct Variant
+      {
+        int first;   // mode
+        int second;  // rank
+        bool within; // the rank counts the paths within the margin only (the variants extended without candidate groups)
+      };
+      std::vector<Variant> variants {{-1, 0, true}};
+      int mode_alternatives[3] = {0, 0, 0}, mode_in_margin[3] = {0, 0, 0};
       std::vector<ProteinHit> variant_hits;
+      std::vector<char> variant_within;
       for (Size v = 0;; v++)
       {
         if (v == 1)
         {
-          for (int m = 0; m <= 2; m++)
-            for (int r = 1; r < mode_alternatives[m] && r <= max_path_alternatives_; r++) variants.emplace_back(m, r);
+          for (int m = 0; m <= 2 && ! alternative_groups_; m++)
+            for (int r = 1; r < mode_alternatives[m] && r <= max_path_alternatives_; r++) variants.push_back({m, r, false});
+          // candidate groups: first the variants within the margin (extended without the groups too), then the others
+          for (int m = 0; m <= 2 && alternative_groups_; m++)
+            for (int r = 1; r < mode_in_margin[m] && r <= max_path_alternatives_; r++) variants.push_back({m, r, true});
+          for (int m = 0; m <= 2 && alternative_groups_; m++)
+            for (int r = std::max(1, mode_in_margin[m]); r < mode_alternatives[m] && r <= max_path_alternatives_; r++) variants.push_back({m, r, false});
         }
         if (v >= variants.size()) break;
         const auto variant = variants[v];
@@ -1364,13 +1511,14 @@ namespace OpenMS
         std::vector<int> mod_starts, mod_ends;
         std::vector<double> mod_masses, mod_tols;
         std::vector<int> mod_vars;                 // 1: the modification is a variable one (named in mod_var_names), 0: blind
-        std::vector<String> mod_var_names, mod_var_accs;
+        std::vector<std::string> mod_var_names, mod_var_accs;
         int max_nterm_index = 0, max_cterm_rindex = 0;
 
         std::map<int, std::map<int, std::vector<Size>>> all_path_map; // mode, num_mod, path
         std::map<int, std::vector<Size>> best_path_map;               // mode, best paths
 
         std::vector<int> used_mode;
+        int pair_growth_deduction = 0; // what a prefix and suffix path pair owes beyond the paths' own penalties
 
         if (! hit.metaValueExists(mi_tag_indices)) continue;
         // the fixed modifications of the hit's database entry
@@ -1407,7 +1555,7 @@ namespace OpenMS
         // terminus outside the window in 136 of 194). Where a tag lands gives the shift at its terminus exactly, and the precursor
         // mass (P - H2O: the residue sum between the termini, up to a blind shift) the shift at the other one.
         {
-          const String& seq = hit.getSequence();
+          const std::string& seq = hit.getSequence();
           std::vector<double> pre, suf;
           getProMasses_(hit, pre, 1, hi.fixed_, fixed_mods_);
           getProMasses_(hit, suf, 0, hi.fixed_, fixed_mods_);
@@ -1453,7 +1601,7 @@ namespace OpenMS
         int terminal_score = 0;
         std::vector<int> terminal_used_mode, terminal_mod_starts, terminal_mod_ends, terminal_mod_vars;
         std::vector<double> terminal_mod_masses, terminal_mod_tols;
-        std::vector<String> terminal_mod_var_names, terminal_mod_var_accs;
+        std::vector<std::string> terminal_mod_var_names, terminal_mod_var_accs;
         std::map<int, std::set<int>> terminal_matched_position_map, terminal_matched_mass_map;
         int terminal_start = -1, terminal_end = -1;
         // suffix fragment masses matched on the suffix path before its first shift, i.e. measured from where that path starts
@@ -1509,14 +1657,45 @@ namespace OpenMS
           hi.visited_.clear(); // dag_ is rebuilt per mode
 
           int alternatives = 0;
+          int in_margin = 0;
           run_(hit, hi, matched_tags, tag_positions, all_path_map[hi.mode_], max_mod_cntr_for_last_mode, variant.first == hi.mode_ ? variant.second : 0,
-               alternatives);
+               alternatives, &in_margin, alternative_groups_ && variant.within);
           if (v == 0) mode_alternatives[hi.mode_] = std::max(mode_alternatives[hi.mode_], alternatives);
+          if (v == 0) mode_in_margin[hi.mode_] = std::max(mode_in_margin[hi.mode_], in_margin);
 
           if (hi.mode_ < 2)
           {
             const auto paths_c = all_path_map.find(0);
             const auto paths_n = all_path_map.find(1);
+            pair_growth_deduction = 0;
+            // the sum of the base penalties of a path's blind shifts (each as the DAG edge charged it, before the
+            // factor of its number in the path)
+            auto blind_penalty_sum = [&](int m, const std::vector<Size>& path) {
+              int sum = 0;
+              const auto& t_pro_masses = hi.pro_mass_map_[m];
+              const auto& t_node_spec = hi.node_spec_map_[m];
+              const auto& t_tol_spec = hi.tol_spec_map_[m];
+              double prev_shift = 0;
+              int prev_blind = 0, prev_count = 0;
+              for (auto iter = path.rbegin(); iter != path.rend(); iter++)
+              {
+                const int pro_index = getProIndex_(*iter, t_pro_masses.size());
+                const int node_index = getNodeIndex_(*iter, t_pro_masses.size());
+                const double shift = t_node_spec[node_index].getMZ() - t_pro_masses[pro_index];
+                const int blind = getBlindModNumber_(*iter);
+                const int count = blind + getVarModNumber_(*iter);
+                if (node_index == 0 && count == 0) prev_shift = shift;
+                if (blind != prev_blind)
+                {
+                  const double tol = t_tol_spec[node_index].getIntensity();
+                  sum += (blind - prev_blind) * blindPenalty_(hi.cur_oriented_seq_.size(), tol, blindModNear_(shift - prev_shift, tol));
+                }
+                if (count > 0 && count != prev_count) prev_shift = shift;
+                prev_blind = blind;
+                prev_count = count;
+              }
+              return sum;
+            };
 
             std::map<int, int> nscores, cscores; // mod and score
 
@@ -1568,10 +1747,43 @@ namespace OpenMS
                 {
                   if (nscores.find(mn) == nscores.end()) continue;
                   int sum_score = nscores[mn] + cscores[mc];
+                  // the shifts of a pair are numbered over the whole proteoform from the N-terminus, as one path
+                  // to the precursor mass numbers them: the suffix path's shifts come after the mn of the prefix path, so each of them
+                  // costs mn times its penalty more than the suffix path charged on its own
+                  int deduction = 0;
+                  if (mn > 0 && mc > 0) deduction = mn * blind_penalty_sum(0, cpath);
+                  sum_score -= deduction;
                   if (max_score >= sum_score) continue;
                   max_score = sum_score;
+                  pair_growth_deduction = deduction;
                   best_path_map[0] = cpath;
                   best_path_map[1] = paths_n->second[mn];
+                }
+              }
+              // No pair within the blind modification count (with max_blind_mod_count 1: each path needs a shift of its own): the better
+              // path alone. Before, the path of the suffix mode, set when only that mode had run, stayed whatever the prefix path
+              // scored. Such a one-sided PrSM with a shift is in a class that is not counted, but it shows which protein the spectrum
+              // is of when a similar protein fits the same fragments (FLASHTnT, choice among similar proteins). Eclip_1479 scan 7554,
+              // oxidised E. coli L11 (N-terminal Met loss and two trimethylations, -46.94 Da, and a shift further on): prefix path
+              // 101, suffix path 19, no pair; the suffix path stayed and the hit was dropped for having no tag on it, while the L11 of
+              // B. theta (59 % identical) paired a prefix path of the same fragments (68) with an unshifted suffix path (9).
+              // Letting each path carry its own shift in every PrSM without a mass was tried and cost identifications (three
+              // lysates: 1002 -> 964 proteins, 5256 -> 5158 proteoforms): the decoys gain the same freedom.
+              if (max_score == 0)
+              {
+                for (const auto& [mn, score] : nscores)
+                {
+                  if (mn > max_blind_mod_cntr_ || score <= max_score) continue;
+                  max_score = score;
+                  best_path_map[1] = paths_n->second[mn];
+                  best_path_map.erase(0);
+                }
+                for (const auto& [mc, score] : cscores)
+                {
+                  if (mc > max_blind_mod_cntr_ || score <= max_score) continue;
+                  max_score = score;
+                  best_path_map[0] = paths_c->second[mc];
+                  best_path_map.erase(1);
                 }
               }
             }
@@ -1634,8 +1846,8 @@ namespace OpenMS
 
             double prev_mass_shift = 0;
             int prev_mod_count = 0, prev_var_count = 0;
-            String oriented_seq = hit.getSequence();
-            if (m == 0) oriented_seq.reverse();
+            std::string oriented_seq = hit.getSequence();
+            if (m == 0) StringUtils::reverse(oriented_seq);
             // the kinds of the fixed modifications per residue in this orientation, as cur_occupied_ in the DAG (empty: none)
             std::vector<std::uint8_t> oriented_occupied;
             if (hi.occupancy_ != nullptr)
@@ -1651,6 +1863,38 @@ namespace OpenMS
             int pre_node_index = 0;
             double mod_mass = 0; //, total_mod_mass = 0;
             // int total_mod_count = getBlindModNumber_(*best_path.begin());
+
+            // Two nodes merged from the same masses are one pair of complementary fragments read both ways round (mode 2, where every
+            // mass is also converted through the precursor mass): a and b read as (prefix, suffix) and as (suffix, prefix). Both can end up
+            // on the path, but only one of the two cleavages is real, so neither bounds a shift: a shift starts and ends at the nodes
+            // around them. In IHFA scan 4248 of the lysate example, 5253.89 Da (y46) and 5978.09 Da (b53 with +16.02) made a node at L46
+            // as well as one at G53; the +16.02 was reported on residues 2-46, with no fragment between L46 and S47, while b49 and y50
+            // on the same path bound it to residues 2-49.
+            std::vector<char> mirrored(best_path.size(), 0);
+            // per node: its masses are those of a node of the path, read the other way round; it ends no shift range either
+            std::vector<char> mirror_nodes;
+            {
+              const auto& ranges = hi.node_range_map_[m];
+              const auto& sources = hi.node_source_map_[m];
+              if (ranges.size() == t_node_spec.size())
+              {
+                mirror_nodes.assign(t_node_spec.size(), 0);
+                for (Size a = 0; a < best_path.size(); a++)
+                {
+                  const int na = getNodeIndex_(best_path[a], t_pro_masses.size());
+                  for (Size b = a + 1; b < best_path.size(); b++)
+                  {
+                    if (! sameMasses_(ranges, sources, na, getNodeIndex_(best_path[b], t_pro_masses.size()))) continue;
+                    mirrored[a] = 1;
+                    mirrored[b] = 1;
+                  }
+                  for (int n = 1; n < (int)t_node_spec.size(); n++)
+                  {
+                    if (sameMasses_(ranges, sources, na, n)) mirror_nodes[n] = 1;
+                  }
+                }
+              }
+            }
 
             for (auto iter = best_path.rbegin(); iter != best_path.rend(); iter++)
             {
@@ -1687,6 +1931,7 @@ namespace OpenMS
               if (m == 0) max_cterm_rindex = std::max(max_cterm_rindex, pro_index);
               if (m == 1) max_nterm_index = std::max(max_nterm_index, pro_index);
               if (m == 2) hi.protein_end_position_ = pro_index;
+              if (mirrored[best_path.rend() - iter - 1]) continue; // matched, but bounds no shift (above)
               if (mod_count != prev_mod_count)
               {
                 mod_mass = mass_shift - prev_mass_shift;
@@ -1694,20 +1939,21 @@ namespace OpenMS
                 // the residues the fragment ladder leaves for the shift, [pre_pro_index, to) in this mode's orientation: the range the DAG edge
                 // tested the variable modifications on (shiftRangeEnd_ of the same two vertices and the same summed shift)
                 const int len = (int)hit.getSequence().size();
-                const int to = shiftRangeEnd_(t_node_spec, hi.tol_spec_map_[m], t_pro_masses, pre_node_index, pre_pro_index, node_index, pro_index, mass_shift);
+                const int to = shiftRangeEnd_(t_node_spec, hi.tol_spec_map_[m], t_pro_masses, pre_node_index, pre_pro_index, node_index, pro_index, mass_shift, &mirror_nodes);
                 int end = m > 0 ? (to - 1) : (len - 1 - pre_pro_index);
                 int start = m > 0 ? (pre_pro_index - 1) : (len - 1 - to);
 
                 const double mod_tol = hi.tol_spec_map_[m][node_index].getIntensity();
                 bool is_var = var_count != prev_var_count;
-                String var_names, var_accs;
+                std::string var_names, var_accs;
+                double var_mass = mod_mass; // a variable modification: the mass of its combination (not the shift as measured)
                 if (is_var)
                 {
                   const int from = pre_pro_index;
                   const int n_site = (m != 0 && pre_node_index == 0) ? pre_pro_index : -1;
                   const int c_site = (m == 0 && pre_node_index == 0) ? pre_pro_index : (m == 2 && node_index == (int)t_node_spec.size() - 1) ? pro_index - 1 : -1;
                   int oriented_site = -1;
-                  var_names = variableModificationNames_(mod_mass, mod_tol, oriented_seq, from, to, n_site, c_site, var_accs, oriented_site,
+                  var_names = variableModificationNames_(mod_mass, mod_tol, oriented_seq, from, to, n_site, c_site, var_accs, oriented_site, var_mass,
                                                          oriented_occupied.empty() ? nullptr : oriented_occupied.data());
                   // The edge fitted a combination on these residues; a name is missing only if the shift measured here (from the previous
                   // shift as observed) is outside the tolerance that the edge's shift met (from the previous shift as searched: the nominal
@@ -1727,7 +1973,10 @@ namespace OpenMS
                 }
                 mod_starts.push_back(start + 1);
                 mod_ends.push_back(end);
-                mod_masses.push_back(mod_mass);
+                // A variable modification is reported with its own mass: the shift as measured holds the error of the masses around it (of
+                // the precursor mass at the last shift of a precursor-mass path), which made the proteoform mass the precursor mass and the
+                // modification a number in ProForma beyond 0.05 Da (final_dd2, 1% PrSMs: 22 of 717 lysate and 81 of 1839 Caco sites)
+                mod_masses.push_back(is_var ? var_mass : mod_mass);
                 mod_tols.push_back(mod_tol);
                 mod_vars.push_back(is_var ? 1 : 0);
                 mod_var_names.push_back(var_names);
@@ -1755,7 +2004,7 @@ namespace OpenMS
             if (debug) { std::cout << std::endl; }
             int mode_score = getScore_(best_path[0]);
             if (m == 2 && hi.protein_end_position_ >= 0 && hi.protein_end_position_ < (int)hit.getSequence().size())
-              mode_score -= truncation_penalty; // penalize C-terminal truncation in the both-termini path
+              mode_score -= truncationPenalty_(hit.getSequence().size()); // penalize C-terminal truncation in the both-termini path
             if (m == 1 && hi.protein_start_position_ >= 0 && hi.protein_end_position_ >= 0 && hi.protein_start_position_ >= hi.protein_end_position_)
             {
               // the N- and C-terminal paths overlap: keep one of them, and drop the modifications and matched positions of the other
@@ -1785,6 +2034,11 @@ namespace OpenMS
               used_mode.push_back(m);
             }
           }
+
+          // the score of a prefix and suffix path pair carries what the pair owed when it was chosen
+          if (hi.mode_ == 1 && pair_growth_deduction > 0 && std::find(used_mode.begin(), used_mode.end(), 0) != used_mode.end()
+              && std::find(used_mode.begin(), used_mode.end(), 1) != used_mode.end())
+            total_score -= pair_growth_deduction;
 
           // A mass inferred from fragments is the sum of one C- and one N-terminal fragment mass; nothing checks that both come from one
           // precursor. It is kept only with evidence in the data: the MS1 precursor mass confirms it, or the spectrum's complementary
@@ -1942,7 +2196,7 @@ namespace OpenMS
             mod_var_accs.erase(mod_var_accs.begin() + k);
           }
         }
-        std::vector<String> mod_ids, mod_accs;
+        std::vector<std::string> mod_ids, mod_accs;
 
         for (int k = 0; k < (int)mod_masses.size(); k++)
         {
@@ -1953,8 +2207,8 @@ namespace OpenMS
             continue;
           }
           auto mod_mass = mod_masses[k];
-          String mod_id = "";
-          String mod_acc = "";
+          std::string mod_id = "";
+          std::string mod_acc = "";
           std::set<int> mod_int_acc;
           for (Size b = blindModLowerBound_(mod_mass - mod_tols[k]); b < blind_mod_masses_.size(); b++)
           {
@@ -2032,10 +2286,10 @@ namespace OpenMS
               {
                 std::vector<int> positions;
                 std::vector<double> masses;
-                String seq = hit.getSequence();
+                std::string seq = hit.getSequence();
 
-                if (hi.protein_end_position_ >= 0) seq = seq.substr(0, hi.protein_end_position_);
-                if (hi.protein_start_position_ >= 0) seq = seq.substr(hi.protein_start_position_);
+                if (hi.protein_end_position_ >= 0) seq = StringUtils::substr(seq, 0, hi.protein_end_position_);
+                if (hi.protein_start_position_ >= 0) seq = StringUtils::substr(seq, hi.protein_start_position_);
                 // the fixed modifications of the proteoform's residues, as positions in seq
                 std::vector<std::pair<int, double>> seq_fixed;
                 if (hi.fixed_ != nullptr)
@@ -2075,8 +2329,8 @@ namespace OpenMS
         hit.setMetaValue(mi_blind_mod_count, (int)std::count(mod_vars.begin(), mod_vars.end(), 0));
         hit.setMetaValue(mi_modification_variable, mod_vars); // 1: a variable (searched) modification, 0: a blind shift
         {
-          // the variable modification names of the path ("A+B," per shift, alternatives separated by ","), for FLASHTnT's penalty learning
-          std::vector<String> var_entries;
+          // the variable modification names of the path ("A+B," per shift, alternatives separated by ",")
+          std::vector<std::string> var_entries;
           for (Size k = 0; k < mod_vars.size(); k++)
           {
             if (mod_vars[k]) var_entries.push_back(mod_var_names[k]);
@@ -2096,6 +2350,39 @@ namespace OpenMS
         hit.setMetaValue(mi_end_position, hi.protein_end_position_);
         hit.setMetaValue(mi_given_mass, given_precursor_mass_);
         hit.setMetaValue(mi_mass, hi.calculated_precursor_mass_);
+        {
+          // The proteoform's own mass: its residues with their fixed modifications, water, the variable modifications at their masses and
+          // the blind shifts as measured. Mass is the measured one (the precursor mass, or the mass inferred from fragments), which the
+          // search compares; the output reports this one, so that the precursor mass error is visible. -1 without a mass, and the measured
+          // one if a residue has no mass.
+          double theoretical = -1;
+          const int first = hi.protein_start_position_ - 1, last = hi.protein_end_position_; // residues [first, last), 0-based
+          if (hi.calculated_precursor_mass_ > 0 && first >= 0 && last > first && last <= (int)hit.getSequence().size())
+          {
+            const auto* rdb = ResidueDB::getInstance();
+            theoretical = Residue::getInternalToFull().getMonoWeight();
+            for (int p = first; p < last && theoretical > 0; p++)
+            {
+              const char aa = hit.getSequence()[p];
+              const Residue* r = (aa >= 'A' && aa <= 'Z' && aa != 'X' && aa != 'B' && aa != 'Z' && aa != 'J') ? rdb->getResidue(aa) : nullptr;
+              if (r == nullptr) theoretical = -1;
+              else theoretical += r->getMonoWeight(Residue::Internal);
+            }
+            if (theoretical > 0 && hi.fixed_ != nullptr)
+            {
+              for (const auto& [p, mass] : *hi.fixed_)
+              {
+                if (p >= first && p < last) theoretical += mass;
+              }
+            }
+            if (theoretical > 0)
+            {
+              for (double m : mod_masses) theoretical += m;
+            }
+            else theoretical = hi.calculated_precursor_mass_;
+          }
+          hit.setMetaValue(mi_theoretical_mass, theoretical);
+        }
         hit.setMetaValue(mi_rt, dspec.getOriginalSpectrum().getRT());
         hit.setMetaValue(mi_num_mass, dspec.size());
         hit.setMetaValue(mi_precursor_score,
@@ -2104,21 +2391,105 @@ namespace OpenMS
                          dspec.getPrecursorPeakGroup().getSNR()); // it should be charge SNR in theory. But mass SNR was written for ease of coding.
         hit.setMetaValue(mi_mass_by_fragments, precursor_by_fragment ? 1 : 0);
         if (report_matched_masses_) hit.setMetaValue(mi_matched_mass_indices, std::vector<int>(matched_masses.begin(), matched_masses.end()));
+        if (report_matched_masses_) // and the masses themselves (FLASHTnT native mode compares the PrSMs of a spectrum by them)
+        {
+          std::vector<double> mv;
+          for (int mi : matched_masses) { if (mi >= 0 && mi < (int)dspec.size()) mv.push_back(dspec[mi].getMonoMass()); }
+          hit.setMetaValue(mi_matched_mass_values, mv);
+        }
         // hit.setMetaValue("Proforma", string)
         variant_hits.push_back(std::move(hit));
+        variant_within.push_back(variant.within ? 1 : 0);
       }
       if (variant_hits.empty()) continue;
       Size best = 0;
-      if (variant_hits.size() > 1)
+      if (variant_hits.size() > 1 && alternative_raw_only_)
+      {
+        // the extension's path (variant 0) stays unless an alternative has a raw score higher by at least alternative_raw_margin_ (a factor
+        // of ten in chance at 1): among such alternatives, the one of the highest raw score
+        const double usual = alternative_scorer_(variant_hits[0]);
+        double best_score = usual;
+        for (Size k = 1; k < variant_hits.size(); k++)
+        {
+          const double score = alternative_scorer_(variant_hits[k]);
+          if (score < usual + alternative_raw_margin_ || score <= best_score) continue;
+          best = k;
+          best_score = score;
+        }
+      }
+      else if (variant_hits.size() > 1 && alternative_pool_ > 0)
+      {
+        // the first path and the alternative_pool_ distinct alternatives (termini and shifts) of the highest extension score, pooled over
+        // the modes; among them the best extension score + alternative_scorer_
+        auto same = [&](const ProteinHit& x, const ProteinHit& y) {
+          if ((int)x.getMetaValue(mi_start_position) != (int)y.getMetaValue(mi_start_position) || (int)x.getMetaValue(mi_end_position) != (int)y.getMetaValue(mi_end_position)) return false;
+          const std::vector<double> mx = x.getMetaValue(mi_modifications).toDoubleList(), my = y.getMetaValue(mi_modifications).toDoubleList();
+          if (mx.size() != my.size()) return false;
+          for (Size j = 0; j < mx.size(); j++)
+            if (std::abs(mx[j] - my[j]) >= 0.05) return false;
+          return true;
+        };
+        std::vector<Size> order;
+        for (Size k = 1; k < variant_hits.size(); k++) order.push_back(k);
+        std::stable_sort(order.begin(), order.end(), [&](Size x, Size y) { return variant_hits[x].getScore() > variant_hits[y].getScore(); });
+        std::vector<Size> kept {0};
+        for (Size k : order)
+        {
+          if ((int)kept.size() > alternative_pool_) break;
+          if (std::any_of(kept.begin(), kept.end(), [&](Size q) { return same(variant_hits[q], variant_hits[k]); })) continue;
+          kept.push_back(k);
+        }
+        // the rank of a kept path by its extension score (the first path keeps its place among them)
+        std::vector<Size> by_score = kept;
+        std::stable_sort(by_score.begin(), by_score.end(), [&](Size x, Size y) { return variant_hits[x].getScore() > variant_hits[y].getScore(); });
+        double best_score = 0;
+        for (Size j = 0; j < kept.size(); j++)
+        {
+          const double score = variant_hits[kept[j]].getScore() + alternative_scorer_(variant_hits[kept[j]]);
+          if (j > 0 && score <= best_score) continue;
+          best = kept[j];
+          best_score = score;
+        }
+        const Size rank = (Size)(std::find(by_score.begin(), by_score.end(), best) - by_score.begin()) + 1;
+#pragma omp critical(path_choice_log)
+        OPENMS_LOG_INFO << "PathChoice\t" << dspec.getScanNumber() << '\t' << variant_hits[best].getAccession() << '\t' << variant_hits.size() << '\t' << kept.size()
+                        << '\t' << rank << '\t' << (best == 0 ? "first path" : "alternative") << std::endl;
+      }
+      else if (variant_hits.size() > 1)
       {
         double best_score = 0;
         for (Size k = 0; k < variant_hits.size(); k++)
         {
+          if (alternative_groups_ && ! variant_within[k]) continue; // not a variant of the choice without groups
           const double score = variant_hits[k].getScore() + alternative_scorer_(variant_hits[k]);
           if (k > 0 && score <= best_score) continue;
           best = k;
           best_score = score;
         }
+      }
+      if (alternative_groups_)
+      {
+        // the hit kept without groups first (CandidateRank 0), then the hits of the other variants that are other proteoforms
+        auto form = [&](const ProteinHit& h) {
+          std::string f = h.getSequence();
+          f += "|" + std::string(h.getMetaValue(mi_start_position).toString()) + "|" + std::string(h.getMetaValue(mi_end_position).toString());
+          f += "|" + std::to_string(std::lround((double)h.getMetaValue(mi_mass) * 100.0));
+          if (h.metaValueExists(mi_modifications)) f += "|" + std::string(h.getMetaValue(mi_modifications).toString());
+          if (h.metaValueExists(mi_modification_starts)) f += "|" + std::string(h.getMetaValue(mi_modification_starts).toString());
+          return f;
+        };
+        std::vector<Size> order {best};
+        std::set<std::string> forms {form(variant_hits[best])};
+        for (Size k = 0; k < variant_hits.size(); k++)
+          if (k != best && forms.insert(form(variant_hits[k])).second) order.push_back(k);
+  #pragma omp critical
+        for (Size r = 0; r < order.size(); r++)
+        {
+          variant_hits[order[r]].setMetaValue("CandidateRank", (int)r);
+          variant_hits[order[r]].setMetaValue("CandidateOf", i);
+          found.emplace_back(i, std::move(variant_hits[order[r]]));
+        }
+        continue;
       }
   #pragma omp critical
       found.emplace_back(i, std::move(variant_hits[best]));
@@ -2127,7 +2498,7 @@ namespace OpenMS
 
     // Hits finish in thread order; order them by their candidate rank so that the result (and, with a single hit per spectrum, the
     // choice among equal scores) does not depend on the schedule.
-    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     for (auto& [index, hit] : found)
     {
       if (! multiple_hits_per_spec && ! proteoform_hits_.empty()) // the best score, the earliest candidate among equal ones
@@ -2415,7 +2786,7 @@ namespace OpenMS
         // prefix path (modes 1, 2): like TopPIC's N-terminal form NME, a form of the intact N-terminus. Penalized, it cost as much as a
         // blind shift, and Met-less proteoforms were reported with Met kept and a -131.04 Da shift (Eclip_1480 YBCJ 1-70).
         const bool met_removal = hi.mode_ != 0 && pro_i == 1 && ! hi.cur_oriented_seq_.empty() && hi.cur_oriented_seq_[0] == 'M';
-        Size vertex2 = getVertex_(0, pro_i, met_removal ? 0 : -truncation_penalty, 0, 0, pro_mass_size); // penalize terminal truncation
+        Size vertex2 = getVertex_(0, pro_i, met_removal ? 0 : -truncationPenalty_(hi.cur_oriented_seq_.size()), 0, 0, pro_mass_size); // penalize terminal truncation
         bool connected = hi.dag_.addEdgeFromVisited(vertex2, start_vertex, hi.visited_); // start_vertex: visited (tested on entry)
 
         if (vertex2 >= hi.dag_.size() || ! connected) continue;
@@ -2588,7 +2959,7 @@ namespace OpenMS
               var_search_success = true;
               num_var_mod += (int)iter->mods.size();
               next_cumulative_mod_mass = cumulative_mod_mass + iter->mass;
-              for (int mod : iter->mods) next_score -= var_mod_penalties_[mod];
+              for (int mod : iter->mods) next_score -= loglr_ ? hi.cur_var_penalty_[mod] : var_mod_penalties_[mod];
               break;
             }
           }
@@ -2600,7 +2971,9 @@ namespace OpenMS
             if (abs_delta_delta > max_mod_mass_ + t_margin) continue; // variable combinations may reach further; blind shifts may not
             if (diagonal_counter > 0) continue;
             // below min_path_score_ already with the base penalty: dropped below whatever the precursor correction and the lookup give
-            if (next_score - (1 + 2 * (multi_ion_score + FLASHTaggerAlgorithm::max_node_score)) < min_path_score_) continue;
+            // the k-th blind shift of the path (num_blind_mod, counted above) costs k times the penalty
+            const int blind_factor = num_blind_mod;
+            if (next_score - blind_factor * std::min(blindPenalty_(hi.cur_oriented_seq_.size(), t_margin, true), blindPenalty_(hi.cur_oriented_seq_.size(), t_margin, false)) < min_path_score_) continue;
 
             next_cumulative_mod_mass = t_delta_mass + truncation_mass;
 
@@ -2620,8 +2993,7 @@ namespace OpenMS
               if (std::abs(t_delta_mass - next_cumulative_mod_mass + truncation_mass) > t_margin) continue;
             }
 
-            next_score -= 1 + 2 * (multi_ion_score + FLASHTaggerAlgorithm::max_node_score);
-            if (! blindModNear_(delta_delta, t_margin)) next_score -= multi_ion_score + FLASHTaggerAlgorithm::max_node_score;
+            next_score -= blind_factor * blindPenalty_(hi.cur_oriented_seq_.size(), t_margin, blindModNear_(delta_delta, t_margin));
           }
         }
 

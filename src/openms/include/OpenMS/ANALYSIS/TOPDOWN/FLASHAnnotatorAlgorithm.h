@@ -8,8 +8,10 @@
 
 #pragma once
 
+#include <array>
+#include <unordered_map>
 #include <OpenMS/DATASTRUCTURES/DefaultParamHandler.h>
-#include <OpenMS/DATASTRUCTURES/String.h>
+#include <OpenMS/DATASTRUCTURES/StringUtils.h>
 #include <OpenMS/KERNEL/MSSpectrum.h>
 #include <limits>
 #include <map>
@@ -86,10 +88,13 @@ public:
   struct OPENMS_DLLAPI PrSM
   {
     /// proteoform sequence (one-letter codes, without modifications)
-    String sequence;
+    std::string sequence;
     std::vector<Modification> modifications;
     /// fragment charges are capped by this charge (<= 0: only by min_mass_per_charge)
     int precursor_charge = 0;
+    /// isolation target m/z of the precursor (0: unknown). 1000 / precursor_mz is its charge density in charges per kDa, whatever
+    /// its oligomer state; above internal_charge_switch the internal-ion thresholds after Asp and before Pro are exchanged
+    double precursor_mz = 0;
     /// if false (undetermined start or end position), prefix or suffix fragments are not annotated
     bool known_n_term = true;
     bool known_c_term = true;
@@ -180,6 +185,19 @@ public:
     /// bonds covered by terminal and accepted internal fragments (both ends of an internal fragment), and their percentage
     int covered_bonds_with_internal = -1;
     double coverage_with_internal = -1;
+    /// bonds that the internal pieces of a decoy shift would add to the terminal coverage, mean over the shifts that measure chance
+    /// (with internal_alpha the half that did not choose the tag lengths; else all, only with report_decoy_envelopes); -1 if not computed
+    double internal_chance_bonds = -1;
+    /// pieces a tag needs after Asp, before Pro and elsewhere for this PrSM (0: no cleavage of the class is accepted)
+    int internal_tag_pieces_asp = -1;
+    int internal_tag_pieces_pro = -1;
+    int internal_tag_pieces_other = -1;
+    /// tolerance (ppm) of the internal pieces around the line offset + slope * m/z (ppm) fitted to the terminal envelopes
+    double internal_tol_ppm = -1;
+    double internal_line_offset = 0;
+    double internal_line_slope = 0;
+    /// with ion_type_detection: the ion types kept for this PrSM, comma-separated ("none" if no set passed); empty without detection
+    std::string detected_ion_types;
     /// summed intensity of the peaks of the accepted terminal envelopes, each peak once (envelopes that share peaks, as z, z+1 and z+2
     /// do, count them once)
     double explained_intensity = -1;
@@ -216,13 +234,68 @@ public:
   void getIsotopeEnvelope(double mono_mass, int charge, std::vector<double>& mzs, std::vector<double>& intensities);
 
   /// the ion types, in the order Fragment::ion_type and Envelope::ion_type refer to
-  const std::vector<String>& getIonTypes() const;
+  const std::vector<std::string>& getIonTypes() const;
 
   /// the internal ion types (C-end type/N-end type, e.g. "b/y"), in the order Envelope::ion_type of an internal fragment refers to
-  const std::vector<String>& getInternalIonTypes() const;
+  const std::vector<std::string>& getInternalIonTypes() const;
 
   /// neutral monoisotopic mass of the proteoform (residues + water + modifications); -1 for an unknown residue
-  static double getProteoformMass(const String& sequence, const std::vector<Modification>& modifications, const FixedModifications& fixed_mods = FixedModifications::none());
+  static double getProteoformMass(const std::string& sequence, const std::vector<Modification>& modifications, const FixedModifications& fixed_mods = FixedModifications::none());
+
+  /// average mass of a sequence (residues + water) minus its monoisotopic mass; NaN for an unknown residue. Converts a monoisotopic
+  /// proteoform mass to the average mass that an isolated native ion of unresolved isotopes is compared with.
+  static double averageMinusMonoMass(const std::string& sequence);
+
+  /// average mass of a sequence (residues + water); -1 for an unknown residue
+  static double getAverageMass(const std::string& sequence);
+
+  /// one protein of an isolated ion: its name and the average monomer masses it may have (e.g. with and without the initiator Met)
+  struct OPENMS_DLLAPI OligomerProtein
+  {
+    std::string name;
+    std::vector<std::pair<std::string, double>> masses; ///< (source, average mass)
+  };
+
+  /// a composition of an isolated ion: copies per protein (in the order of the proteins given), one mass per protein, at one charge
+  struct OPENMS_DLLAPI OligomerCandidate
+  {
+    std::vector<int> copies;
+    std::vector<int> variant;          ///< index into OligomerProtein::masses per protein (-1: no copy)
+    int charge = 0;
+    double ion_mass = 0;               ///< z * (m/z - proton), or the measured precursor mass
+    double composition_mass = 0;
+    double difference = 0;             ///< ion mass - composition mass
+  };
+
+  /**
+    @brief the compositions of an isolated ion from the proteins identified in its spectrum
+
+    Compositions: n copies of one protein (n up to the mass that charge 60 allows, n * M <= 60 * m/z) and, with several proteins, 0-4 copies
+    of each (at least two proteins present), each with every combination of the proteins' mass variants. Only (copies, charge) without a
+    common divisor count (k copies of a composition at k-fold charge are the same m/z; the smallest is kept). Ion mass = z * (m/z - proton).
+    @param inside_only false: per composition its best charge (smallest |difference|), all compositions, the best first; true: every
+           distinct composition (copies) with at least one charge at which its m/z lies in the isolation window [m/z - @p lower,
+           m/z + @p upper], once, with the charge and mass variants of the smallest |difference| inside, the best first
+    @param charge > 0: the highest charge tested (a charge given by the user: charges 1 to it); 0: charges 1-60
+  */
+  static std::vector<OligomerCandidate> oligomerCandidates(const std::vector<OligomerProtein>& proteins, double isolation_mz, bool inside_only = false,
+                                                           double lower = 0, double upper = 0, int charge = 0);
+
+  /// the share of decoy ions with exactly one distinct composition inside the isolation window (several charges of it count once): the isolation m/z shifted by 200 fixed offsets
+  /// of +-5 to +-50 m/z (100 per side, evenly spaced), each with the same proteins, window and highest charge (0: 60) as oligomerCandidates
+  static double oligomerChance(const std::vector<OligomerProtein>& proteins, double isolation_mz, double lower, double upper, int charge = 0);
+
+  /**
+    @brief the compositions of an isolated ion of known mass: every distinct composition (copies, as in oligomerCandidates) whose mass lies
+    within @p tolerance Da of @p ion_mass, once, with the mass variants closest to it, the closest first. No charge is enumerated and no
+    isolation window is used; charge is the one at which the composition's m/z is closest to @p isolation_mz (0 if not given), for output only.
+  */
+  static std::vector<OligomerCandidate> oligomerCandidatesByMass(const std::vector<OligomerProtein>& proteins, double ion_mass, double tolerance,
+                                                                 double isolation_mz = 0);
+
+  /// the share of 200 decoy ion masses with exactly one distinct composition within @p tolerance: @p ion_mass shifted to either side by
+  /// max(2 x tolerance, 0.1% of the mass) plus 0-1% of the mass (100 per side, evenly spaced), same proteins
+  static double oligomerChanceByMass(const std::vector<OligomerProtein>& proteins, double ion_mass, double tolerance);
 
   /// -log10 P(X >= k) for X ~ Binomial(n, p), computed in log space and capped at max_score_
   static double binomialTailScore(int n, int k, double p);
@@ -232,9 +305,10 @@ public:
 
     Only those spectra are kept in memory. Scan numbers come from the native IDs; when they carry none, they are the spectrum
     index + 1 (the file is then read a second time, all spectra). The spectra are as in the file (profile or centroided).
+    A Thermo .raw file is read with Thermo's peak picking, or as acquired with @p thermo_profile.
     @return the number of spectra read
   */
-  static Size loadSpectra(const String& mzml_file, const std::set<int>& scans, std::map<int, MSSpectrum>& spectra);
+  static Size loadSpectra(const std::string& mzml_file, const std::set<int>& scans, std::map<int, MSSpectrum>& spectra, bool thermo_profile = false);
 
   /// the peak arrays of a raw spectrum, centroided with PeakPickerHiRes if it is a profile spectrum, at most the 30000 most intense peaks
   /// (FLASHDeconv's cap for centroided spectra); true if it was centroided here
@@ -246,9 +320,57 @@ public:
     The charge of the raw precursor if @p precursor_mass has an isotope peak in the isolation window at that charge (or no mass is
     given, or the charges agree); else the charge implied by the mass and the isolation target m/z if that one does; else the
     larger of the two. Without a raw charge, the implied charge; without a mass either, 0 (no cap beyond min_mass_per_charge).
-    @param reason 0 raw charge, 1 implied charge, 2 the larger of both, 3 implied charge (no raw charge), 4 no cap
+    Without a precursor mass, a raw charge of 1 at which the isolation target m/z cannot hold @p proteoform_mass (the precursor is
+    the proteoform or a complex containing it, so it is at least that heavy) is ignored: 0 (no cap). Thermo raw files of native runs
+    record 1 when the charge is not determined, which would cap every fragment at 1+.
+    @param reason 0 raw charge, 1 implied charge, 2 the larger of both, 3 implied charge (no raw charge), 4 no cap,
+           5 no cap (raw charge too low for the proteoform)
   */
-  int precursorChargeCap(const MSSpectrum& raw, double precursor_mass, int& reason);
+  int precursorChargeCap(const MSSpectrum& raw, double precursor_mass, int& reason, double proteoform_mass = 0);
+
+  /**
+    @brief the precursor check of a proteoform mass: its isotope envelope in the precursor region of a spectrum
+
+    The envelope of @p mass is tested as a fragment envelope is (same peaks, tolerance, cosine and correlation), at every charge at
+    which its most abundant peak lies in [@p low, @p high] (m/z; the isolation window). True if one is accepted.
+    @param decoy_matched the decoy shifts (decoy_shifts) for which the mass moved by the shift has an accepted envelope in the same
+           region: the chance of the check in this spectrum, out of @p decoy_tried
+  */
+  bool precursorEnvelope(const PeakArrays& spec, double mass, double low, double high, int& decoy_matched, int& decoy_tried);
+
+  /**
+    @brief The systematic part of ppm errors that are a mix of real matches (a narrow peak at the offset) and chance matches (flat
+    over the search range). The densest window of @p window ppm in the sorted @p errors is taken; it is accepted when its count k is at
+    least @p min_count and beyond a flat distribution of all the errors over +-@p range (Poisson, expected n x window / (2 x range),
+    P(X >= k) below @p p_max). One fixed rule for every spectrum.
+    @return true if accepted; then @p offset is the median of the errors in the window and @p count their number
+  */
+  static bool densestErrorWindow(std::vector<double> errors, double range, double& offset, int& count, double window = 10.0, int min_count = 8,
+                                 double p_max = 1e-3);
+
+  /// a candidate proteoform of one protein in one spectrum, for chooseCandidate
+  struct OPENMS_DLLAPI Candidate
+  {
+    /// 0: the proteoform reported without the choice; then the alternatives
+    int rank = 0;
+    /// the precursor check passed (precursorEnvelope)
+    bool precursor = false;
+    /// both termini are determined, with terminal fragments beyond chance on each side
+    bool termini = false;
+    /// raw score (Result::score), without a correction for a blind mass shift
+    double raw = 0;
+  };
+
+  /**
+    @brief the candidate kept among the candidate proteoforms of one protein in one spectrum
+
+    (a) if some candidates pass the precursor check, only those stay; (b) if some of the ones left have both termini determined beyond
+    chance, only those stay; (c) of the ones left, the lowest rank is kept unless another one has a raw score higher than that one's
+    by at least @p raw_margin: then the one of the highest raw score.
+    @param step 'd' if rank 0 is kept; else the step at which rank 0 was left: 'a', 'b' or 'c'
+    @return the index of the kept candidate in @p candidates
+  */
+  static Size chooseCandidate(const std::vector<Candidate>& candidates, char& step, double raw_margin = 1.0);
 
 protected:
   void updateMembers_() override;
@@ -315,9 +437,20 @@ private:
   /// matchEnvelope_ once the window of the most abundant peak may hold a peak; @p base = mass + z * proton, @p scale = cal_factor / z
   bool searchEnvelope_(const PeakArrays& spec, const PeakOccupancy& occupancy, double base, double scale, int bin, EnvelopeMatch& match) const;
   /// the median ppm error of the calibration envelopes, or 0 if there are fewer than min_calibration_envelopes_
-  double calibrate_(const PeakArrays& spec, const std::vector<Fragment>& fragments, int& count) const;
+  /// @p estimate: 0 median, 1 densest (both on the nearest peak of each fragment and charge), 3 window (every envelope offset within +-30 ppm, densest)
+  double calibrate_(const PeakArrays& spec, const std::vector<Fragment>& fragments, int& count, int estimate) const;
   /// annotate one PrSM (without the scores, which are computed afterwards); @p sorted_intensities: the spectrum's intensities, sorted
-  void annotateOne_(const PeakArrays& spec, const std::vector<double>& sorted_intensities, const PrSM& prsm, Result& result) const;
+  /// @p estimate: the calibration estimate used (0 median, 1 densest, 3 window; -1: as calibration_estimate says, both and the better score for "best")
+  void annotateOne_(const PeakArrays& spec, const std::vector<double>& sorted_intensities, const PrSM& prsm, Result& result, int estimate = -1) const;
+
+  /**
+    @brief Read the ion types present in one spectrum (ion_type_detection). Complementary types are tested as sets (b with y, a with x,
+    c with one of z, z+1, z+2; a type without its partner alone). Each set counts its bonds not yet covered by the sets kept so far, in
+    the target and in the decoy shifts of even index (the choosing half); the set with the smallest Poisson P(X >= k) is kept while that
+    P is below 0.01 divided by the number of sets left. Returns, per ion type, 1 if kept.
+  */
+  std::vector<char> detectIonTypes_(const PeakArrays& spec, const PeakOccupancy& occupancy, const std::vector<Fragment>& fragments, double cal_factor,
+                                    int length) const;
 
   /**
     The internal pieces of a proteoform: residues [first, last] with 1 <= first < last <= L - 2 (both ends inside) and at most
@@ -337,22 +470,46 @@ private:
     int lastMax(int first) const { return std::min(length - 2, first + max_length - 1); }
   };
 
+  /// internal pieces of one world (the target, or the pieces moved by a decoy shift): which are accepted, and their runs
+  struct InternalWorld
+  {
+    std::vector<char> accepted;
+    /// per piece, the size of its run of consecutive lengths among the pieces that share its last / first residue
+    std::vector<int> run_end, run_start;
+    /// per cleavage a (after residue a), the longest run of pieces ending with a / starting right after a
+    std::vector<int> site_end, site_start;
+    /// envelopes of the accepted pieces (kept only on request)
+    std::unordered_map<int, std::vector<Envelope>> envelopes;
+  };
+
   /**
-    Internal fragments of one world (the target, or the pieces moved by @p shift): every piece is tested at all its charges (an
-    envelope whose most abundant peak is a peak of an accepted terminal envelope, @p terminal_peaks, is not used). The cleavage after
-    residue a is authentic if, for one internal ion type, pieces of consecutive lengths that all end with a, or all start right after
-    it, are accepted: at least min_tag_length_asp + 1 of them if a is Asp, else min_tag_length + 1 (a tag of that length). Ladder
-    pieces count. Beyond the ladders, accepted pieces with an end at an authentic cleavage (found here or given in @p given_authentic:
-    a decoy world gets the target's, so that chance matches of the extension at real cleavages are measured too) count if they lie
-    in a run of at least @p extension_min_run consecutive lengths there (1: every piece, 2: a tag of length one; 0: none). Returns
-    the counted pieces as (first, last); their envelopes are added to @p envelopes if @p record; @p authentic (one flag per residue)
-    receives the authentic cleavages found in this world.
+    Internal fragments of one world: every piece is tested at all its charges. An envelope is used if its most abundant peak is not
+    a peak of an accepted terminal envelope (@p terminal_peaks) and lies within @p tol_ppm of the line
+    @p line_offset + @p line_slope * m/z (ppm) that the terminal envelopes define. Then, for the cleavage after residue a and one
+    internal ion type, the runs of accepted pieces of consecutive lengths that all end with a, or all start right after it.
   */
-  std::set<std::pair<int, int>> annotateInternal_(const PeakArrays& spec, const PeakOccupancy& occupancy, const std::vector<double>& sorted_intensities,
-                                                  const InternalPieces& pieces, const String& sequence,
-                                                  const std::vector<char>& terminal_peaks, double cal_factor, double shift, bool record,
-                                                  int extension_min_run, const std::vector<char>& given_authentic,
-                                                  std::vector<Envelope>& envelopes, std::vector<char>& authentic) const;
+  void matchInternal_(const PeakArrays& spec, const PeakOccupancy& occupancy, const std::vector<double>& sorted_intensities, const InternalPieces& pieces,
+                      const std::vector<char>& terminal_peaks, double cal_factor, double shift, double line_offset, double line_slope, double tol_ppm,
+                      bool keep_envelopes, InternalWorld& world) const;
+
+  /**
+    The counted pieces of a world. The cleavage after residue a is authentic if one of its runs has at least @p site_min_run[a]
+    pieces (a tag); the pieces of such runs count. Beyond them, accepted pieces with an end at an authentic cleavage (of this world
+    or given in @p given_authentic: a decoy world gets the target's, so that chance matches of the extension at real cleavages are
+    measured too) count if they lie in a run of at least @p extension_min_run pieces there (1: every piece, 2: a tag of length one;
+    0: none). Returns the counted pieces as (first, last); their envelopes are added to @p envelopes if @p record; @p authentic
+    (one flag per residue) receives the authentic cleavages of this world.
+  */
+  std::set<std::pair<int, int>> countInternal_(const InternalPieces& pieces, const InternalWorld& world, const std::vector<int>& site_min_run,
+                                               int extension_min_run, const std::vector<char>& given_authentic, bool record,
+                                               std::vector<Envelope>& envelopes, std::vector<char>& authentic) const;
+
+  /**
+    Tag lengths from the decoy shifts (internal_alpha): for the cleavages after Asp (0), before Pro (1) and elsewhere (2), the
+    smallest number of pieces k at which the decoy worlds in @p choosing give at most alpha of the cleavages the target has with a
+    run of at least k pieces. Beyond the longest run the decoys show, their count is continued geometrically. 0: no length passes.
+  */
+  std::array<int, 3> chooseTagLengths_(const std::string& sequence, const std::vector<InternalWorld>& worlds, const std::vector<Size>& choosing) const;
 
   /// matched peaks an envelope with @p predicted kept isotope peaks needs; -1 if it cannot be annotated
   int requiredPeaks_(int predicted) const;
@@ -372,6 +529,8 @@ private:
   std::vector<double> residue_masses_; ///< by one-letter code, upper and lower case, with fixed_mods_
   double cal_tol_ = 20.0;
   bool calibrate_on_ = true;
+  bool calibration_all_ions_ = false;
+  int calibration_estimate_ = 0; ///< calibration_estimate: 0 median, 1 densest, 2 best (median and densest, the better), 3 window
   int min_peaks_ = 3;
   int min_peaks_small_ = 2;
   std::vector<double> terminal_calibration_ {0.479, 0.697};
@@ -383,18 +542,29 @@ private:
   double max_mass_ = 200000.0;
   double p1_ = 0.3;
   bool report_decoys_ = false;
+  bool detect_ion_types_ = false;
+  bool loss_check_ = false; ///< ion_type_detection_loss_check: until c is kept, z forms must exceed the y - H2O losses
   bool internal_on_ = true;
   int internal_max_length_ = 150;
-  /// pieces in a ladder that make a cleavage authentic: after Asp, and elsewhere (tag length + 1)
-  int min_run_asp_ = 2;
-  int min_run_other_ = 4;
+  /// pieces in a ladder that make a cleavage authentic: after Asp, elsewhere, and before Pro (tag length + 1)
+  int min_run_asp_ = 4;
+  int min_run_other_ = 6;
+  int min_run_pro_ = 5;
+  /// charges per kDa of the precursor above which the thresholds after Asp and before Pro are exchanged (0: never)
+  double charge_switch_ = 0.45;
+  /// only internal pieces of the b/y type (two collisional cleavages)
+  bool internal_by_only_ = true;
+  /// share of chance cleavages allowed when the tag lengths are taken from the decoy shifts (0: fixed lengths)
+  double internal_alpha_ = 0.05;
+  /// tolerance (ppm) of internal pieces: 0 automatic (from the terminal envelopes), > 0 fixed, < 0 the input tolerance without a line
+  double internal_tol_ = 0;
   /// minimum run of consecutive lengths for pieces beyond the ladders: 0 none, 1 all, 2 a tag of length one
-  int extension_min_run_ = 2;
+  int extension_min_run_ = 0;
   /// internal ion types: mass added to the residue sum (C-end prefix shift + N-end suffix shift - H2O), and their names
   std::vector<double> internal_offsets_;
-  std::vector<String> internal_ion_types_;
+  std::vector<std::string> internal_ion_types_;
   std::vector<double> decoy_shifts_;
-  std::vector<String> ion_types_;
+  std::vector<std::string> ion_types_;
   /// mass added to the residue sum of a fragment, per ion type; and whether the ion type is a prefix (N-terminal) one
   std::vector<double> ion_shifts_;
   std::vector<bool> ion_is_prefix_;

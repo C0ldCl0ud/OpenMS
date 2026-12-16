@@ -55,6 +55,11 @@ struct FLASHGappedTaggerAlgorithm::BinBitmaps
   std::vector<std::uint32_t> stretch_end;
   /// every standard residue weighs more than 0 (with its fixed modifications): the windows from a position then ascend in mass
   bool increasing = true;
+  /// per class (positions whose windows fall into the same bins) its positions, ascending, at [class_start[c], class_start[c + 1]) of
+  /// class_positions; the bitmaps hold the classes
+  std::vector<std::uint32_t> class_start, class_positions;
+  /// whether the bitmaps hold classes; else positions (the classes are then not kept: they would save little, and cost the search time)
+  bool by_class = false;
 };
 
 FLASHGappedTaggerAlgorithm::FLASHGappedTaggerAlgorithm() : DefaultParamHandler("FLASHGappedTaggerAlgorithm")
@@ -114,6 +119,7 @@ Size FLASHGappedTaggerAlgorithm::getIndexBytes() const
   if (bins_)
   {
     for (const auto& b : bins_->bitmaps) bitmap_bytes += b.getSizeInBytes(false);
+    bitmap_bytes += (bins_->class_start.size() + bins_->class_positions.size() + bins_->stretch_end.size()) * sizeof(std::uint32_t);
   }
   return bitmap_bytes + slot_count_.size() * sizeof(std::uint64_t) + slot_.size() * sizeof(std::uint32_t) + cum_mass_.size() * sizeof(double) + valid_.size() + plausible_bits_.size() * sizeof(std::uint64_t)
          + plausible_rank_.size() * sizeof(std::uint32_t);
@@ -166,7 +172,7 @@ void FLASHGappedTaggerAlgorithm::buildIndex(const std::vector<std::string>& prot
   }
 
   // every window of 1 .. max_length residues, binned by mass; a non-standard residue ends the windows containing it, and windows
-  // never cross proteins. Start positions are walked in the outer loop, so each bin receives its positions in ascending order.
+  // never cross proteins
   key_min_ = 0;
   key_max_ = key_(max_gap_mass_);
   const int max_length = (int)(max_gap_mass_ / min_residue_mass);
@@ -175,39 +181,191 @@ void FLASHGappedTaggerAlgorithm::buildIndex(const std::vector<std::string>& prot
 #ifdef _OPENMP
   if (! omp_in_parallel()) threads = std::max(1, omp_get_max_threads());
 #endif
-  // the proteins in chunks of about equal residue counts, counted and filled in parallel: a bin receives the positions of the chunks
-  // in chunk order, so they stay ascending
-  const int n_chunks = threads;
-  std::vector<Size> chunk_begin(n_chunks + 1, n_proteins);
-  for (int c = 0; c < n_chunks; ++c)
+  auto bins = std::make_shared<BinBitmaps>();
+  bins->stretch_end.assign(total, 0);
+  for (Size k = 0; k < n_proteins; ++k)
   {
-    const auto first = std::lower_bound(offsets_.begin(), offsets_.begin() + (std::ptrdiff_t)n_proteins, total * c / n_chunks);
-    chunk_begin[c] = (Size)(first - offsets_.begin());
-  }
-  // per chunk and bin the number of windows, then where the next window goes in the positions of the bin
-  std::vector<std::vector<std::uint64_t>> counts(n_chunks, std::vector<std::uint64_t>(n_bins, 0));
-  // the start positions of the windows grouped by bin, ascending in each (staged for the bitmaps)
-  std::vector<std::uint64_t> post_offsets;
-  std::vector<std::uint32_t, DefaultInitAllocator<std::uint32_t>> postings; // written in full by the second pass before any read
-  // first pass counts the windows per bin, the second fills the positions
-  auto enumerate = [&](int chunk, bool fill) {
-    auto& cursor = counts[chunk];
-    for (Size p = chunk_begin[chunk]; p < chunk_begin[chunk + 1]; ++p)
+    Size end = offsets_[k + 1];
+    for (Size i = end; i-- > offsets_[k];)
     {
-      const Size begin = offsets_[p], end = offsets_[p + 1];
-      for (Size start = begin; start < end; ++start)
+      if (! valid_[i]) end = i;
+      bins->stretch_end[i] = (std::uint32_t)end;
+      bins->increasing = bins->increasing && (! valid_[i] || cum_mass_[i + 1] > cum_mass_[i]);
+    }
+  }
+  const auto& stretch_end = bins->stretch_end;
+  // the bins of the windows starting at a (standard) position, in window order: they end within its run of standard residues and at most
+  // max_length residues on, the last at or below the heaviest bin
+  auto forEachKey = [&](Size start, auto&& f) {
+    const Size last = std::min<Size>(stretch_end[start], start + (Size)max_length);
+    const double base = cum_mass_[start];
+    for (Size stop = start + 1; stop <= last; ++stop)
+    {
+      const std::int64_t key = key_(cum_mass_[stop] - base);
+      if (key > key_max_) break;
+      f(key);
+    }
+  };
+
+  // Positions whose windows fall into the same bins are one class (a database of proteoforms repeats its proteins, with a fixed
+  // modification or a variant elsewhere: human UniProtKB XML, 223302 entries, has 28.6 million classes of 172.6 million positions). The bins
+  // hold the classes, numbered by their first position; a class stands for all its positions, so every set of positions the search reads
+  // from the bins is that of the original positions. Classes are found by a hash of the bins of each position and confirmed bin by bin.
+  // per position, its class (max: none, a non-standard residue)
+  std::vector<std::uint32_t> class_of(total, std::numeric_limits<std::uint32_t>::max());
+  {
+    std::vector<std::uint64_t> hash(total, 0);
+#pragma omp parallel for schedule(dynamic, 4096) if (threads > 1)
+    for (long p = 0; p < (long)total; ++p)
+    {
+      if (! valid_[p]) continue;
+      std::uint64_t h = 0x9E3779B97F4A7C15ULL;
+      forEachKey((Size)p, [&h](std::int64_t key) {
+        std::uint64_t x = h ^ (std::uint64_t)key;
+        x ^= x >> 33;
+        x *= 0xFF51AFD7ED558CCDULL;
+        x ^= x >> 33;
+        x *= 0xC4CEB9FE1A85EC53ULL;
+        h = x ^ (x >> 33);
+      });
+      hash[p] = h;
+    }
+    // positions grouped by the top bits of their hash, ascending in each group (counted per block of positions, then placed)
+    constexpr int group_bits = 12;
+    const Size n_groups = Size(1) << group_bits, block = Size(1) << 20, n_blocks = (total + block - 1) / block;
+    auto groupOf = [&](Size p) { return (Size)(hash[p] >> (64 - group_bits)); };
+    std::vector<std::uint64_t> cursor(n_blocks * n_groups, 0);
+#pragma omp parallel for schedule(dynamic, 1) if (threads > 1)
+    for (long b = 0; b < (long)n_blocks; ++b)
+    {
+      for (Size p = (Size)b * block; p < std::min(total, (Size)(b + 1) * block); ++p)
       {
-        if (! valid_[start]) continue;
-        const Size last = std::min(end, start + (Size)max_length);
-        for (Size stop = start + 1; stop <= last; ++stop)
+        if (valid_[p]) ++cursor[(Size)b * n_groups + groupOf(p)];
+      }
+    }
+    std::vector<std::uint64_t> group_start(n_groups + 1, 0);
+    std::uint64_t placed = 0;
+    for (Size g = 0; g < n_groups; ++g)
+    {
+      group_start[g] = placed;
+      for (Size b = 0; b < n_blocks; ++b)
+      {
+        const std::uint64_t count = cursor[b * n_groups + g];
+        cursor[b * n_groups + g] = placed;
+        placed += count;
+      }
+    }
+    group_start[n_groups] = placed;
+    std::vector<std::uint32_t> grouped(placed);
+#pragma omp parallel for schedule(dynamic, 1) if (threads > 1)
+    for (long b = 0; b < (long)n_blocks; ++b)
+    {
+      for (Size p = (Size)b * block; p < std::min(total, (Size)(b + 1) * block); ++p)
+      {
+        if (valid_[p]) grouped[cursor[(Size)b * n_groups + groupOf(p)]++] = (std::uint32_t)p;
+      }
+    }
+    cursor.clear();
+    cursor.shrink_to_fit();
+    // in each group, by hash (stably: ascending positions within a hash); a position joins the first earlier class of its hash whose
+    // first position has the same bins, else it starts a class (class_of: the first position of its class, for now)
+    auto sameKeys = [&](Size a, Size b) {
+      const Size last_a = std::min<Size>(stretch_end[a], a + (Size)max_length), last_b = std::min<Size>(stretch_end[b], b + (Size)max_length);
+      Size sa = a + 1, sb = b + 1;
+      for (;; ++sa, ++sb)
+      {
+        const bool more_a = sa <= last_a, more_b = sb <= last_b;
+        const std::int64_t ka = more_a ? key_(cum_mass_[sa] - cum_mass_[a]) : key_max_ + 1;
+        const std::int64_t kb = more_b ? key_(cum_mass_[sb] - cum_mass_[b]) : key_max_ + 1;
+        const bool end_a = ka > key_max_, end_b = kb > key_max_;
+        if (end_a || end_b) return end_a && end_b;
+        if (ka != kb) return false;
+      }
+    };
+#pragma omp parallel for schedule(dynamic, 8) if (threads > 1)
+    for (long g = 0; g < (long)n_groups; ++g)
+    {
+      auto first = grouped.begin() + (std::ptrdiff_t)group_start[g], last = grouped.begin() + (std::ptrdiff_t)group_start[g + 1];
+      std::stable_sort(first, last, [&](std::uint32_t a, std::uint32_t b) { return hash[a] < hash[b]; });
+      std::vector<std::uint32_t> firsts; // the classes of the current hash, by their first positions
+      for (auto it = first; it != last;)
+      {
+        auto run_end = it;
+        while (run_end != last && hash[*run_end] == hash[*it]) ++run_end;
+        firsts.clear();
+        for (; it != run_end; ++it)
         {
-          if (! valid_[stop - 1]) break;
-          const std::int64_t key = key_(cum_mass_[stop] - cum_mass_[start]);
-          if (key > key_max_) break;
-          if (fill) { postings[cursor[(Size)key]++] = (std::uint32_t)start; }
-          else { ++cursor[(Size)key]; }
+          const std::uint32_t p = *it;
+          std::uint32_t joined = p;
+          for (std::uint32_t f : firsts)
+          {
+            if (sameKeys(f, p))
+            {
+              joined = f;
+              break;
+            }
+          }
+          if (joined == p) firsts.push_back(p);
+          class_of[p] = joined;
         }
       }
+    }
+  }
+  // classes numbered by their first positions; their positions ascending in each
+  std::uint32_t n_classes = 0;
+  for (Size p = 0; p < total; ++p)
+  {
+    auto& c = class_of[p];
+    if (c == std::numeric_limits<std::uint32_t>::max()) continue;
+    c = c == (std::uint32_t)p ? n_classes++ : class_of[c];
+  }
+  bins->class_start.assign((Size)n_classes + 1, 0);
+  for (Size p = 0; p < total; ++p)
+  {
+    if (class_of[p] != std::numeric_limits<std::uint32_t>::max()) ++bins->class_start[class_of[p] + 1];
+  }
+  for (Size c = 0; c < n_classes; ++c) bins->class_start[c + 1] += bins->class_start[c];
+  bins->class_positions.resize(bins->class_start[n_classes]);
+  {
+    std::vector<std::uint32_t> fill(bins->class_start.begin(), bins->class_start.end() - 1);
+    for (Size p = 0; p < total; ++p)
+    {
+      if (class_of[p] != std::numeric_limits<std::uint32_t>::max()) bins->class_positions[fill[class_of[p]]++] = (std::uint32_t)p;
+    }
+  }
+  std::vector<std::uint32_t>().swap(class_of);
+  // classes when they are at most 80% of the positions (human UniProtKB XML: 17%; human FASTA: 98%)
+  bins->by_class = (Size)n_classes * 5 <= bins->class_positions.size() * 4;
+  if (! bins->by_class)
+  {
+    std::vector<std::uint32_t>().swap(bins->class_start);
+    std::vector<std::uint32_t>().swap(bins->class_positions);
+  }
+  const bool by_class = bins->by_class;
+  const auto& class_start = bins->class_start;
+  const auto& class_positions = bins->class_positions;
+
+  // the classes (positions) in chunks of equal numbers, counted and filled in parallel: a bin receives the classes of the chunks in chunk
+  // order, so they stay ascending
+  const int n_chunks = threads;
+  const Size n_items = by_class ? (Size)n_classes : total;
+  std::vector<Size> chunk_begin(n_chunks + 1, n_items);
+  for (int c = 0; c < n_chunks; ++c) chunk_begin[c] = n_items * c / n_chunks;
+  // per chunk and bin the number of windows, then where the next window goes in the classes of the bin
+  std::vector<std::vector<std::uint64_t>> counts(n_chunks, std::vector<std::uint64_t>(n_bins, 0));
+  // the classes of the windows grouped by bin, ascending in each (staged for the bitmaps)
+  std::vector<std::uint64_t> post_offsets;
+  std::vector<std::uint32_t, DefaultInitAllocator<std::uint32_t>> postings; // written in full by the second pass before any read
+  // first pass counts the windows per bin, the second fills the classes
+  auto enumerate = [&](int chunk, bool fill) {
+    auto& cursor = counts[chunk];
+    for (Size c = chunk_begin[chunk]; c < chunk_begin[chunk + 1]; ++c)
+    {
+      if (! by_class && ! valid_[c]) continue;
+      forEachKey(by_class ? (Size)class_positions[class_start[c]] : c, [&](std::int64_t key) {
+        if (fill) { postings[cursor[(Size)key]++] = (std::uint32_t)c; }
+        else { ++cursor[(Size)key]; }
+      });
     }
   };
 #pragma omp parallel for schedule(dynamic, 1) if (threads > 1)
@@ -235,28 +393,22 @@ void FLASHGappedTaggerAlgorithm::buildIndex(const std::vector<std::string>& prot
   for (int c = 0; c < n_chunks; ++c) enumerate(c, true);
   counts.clear();
 
-  // the positions of each bin as a Roaring bitmap (run containers where they are smaller)
+  // the classes of each bin as a Roaring bitmap (run containers where they are smaller); its number of positions, those of its classes
   const Size n_slots = post_offsets.size() - 1;
-  auto bins = std::make_shared<BinBitmaps>();
-  bins->stretch_end.assign(total, 0);
-  for (Size k = 0; k < n_proteins; ++k)
-  {
-    Size end = offsets_[k + 1];
-    for (Size i = end; i-- > offsets_[k];)
-    {
-      if (! valid_[i]) end = i;
-      bins->stretch_end[i] = (std::uint32_t)end;
-      bins->increasing = bins->increasing && (! valid_[i] || cum_mass_[i + 1] > cum_mass_[i]);
-    }
-  }
   bins->bitmaps.resize(n_slots);
   slot_count_.assign(n_slots, 0);
 #pragma omp parallel for schedule(dynamic, 64) if (threads > 1)
   for (long s = 0; s < (long)n_slots; ++s)
   {
     auto& bitmap = bins->bitmaps[s];
-    slot_count_[s] = post_offsets[s + 1] - post_offsets[s];
-    bitmap.addMany((size_t)slot_count_[s], postings.data() + post_offsets[s]);
+    std::uint64_t positions = 0;
+    if (! by_class) positions = post_offsets[s + 1] - post_offsets[s];
+    else
+    {
+      for (std::uint64_t i = post_offsets[s]; i < post_offsets[s + 1]; ++i) positions += class_start[postings[i] + 1] - class_start[postings[i]];
+    }
+    slot_count_[s] = positions;
+    bitmap.addMany((size_t)(post_offsets[s + 1] - post_offsets[s]), postings.data() + post_offsets[s]);
     bitmap.runOptimize();
     bitmap.shrinkToFit();
   }
@@ -445,7 +597,20 @@ void FLASHGappedTaggerAlgorithm::search(const DeconvolvedSpectrum& dspec, double
   constexpr Size direct_max_positions = 256;
   roaring::Roaring both;
   std::vector<const roaring::Roaring*> union_inputs;
-  // the positions of @p positions in a bin of range k, in place
+  // the bitmaps hold classes of positions (buildIndex): @p classes (ascending) to their positions, ascending
+  const auto& class_start = bins_->class_start;
+  const auto& class_positions = bins_->class_positions;
+  const bool by_class = bins_->by_class;
+  std::vector<std::uint32_t> expanded;
+  auto toPositions = [&](std::vector<std::uint32_t>& classes) {
+    if (! by_class) return;
+    expanded.clear();
+    for (std::uint32_t c : classes)
+      expanded.insert(expanded.end(), class_positions.begin() + class_start[c], class_positions.begin() + class_start[c + 1]);
+    if (! std::is_sorted(expanded.begin(), expanded.end())) std::sort(expanded.begin(), expanded.end());
+    classes.swap(expanded);
+  };
+  // the classes (positions) of @p positions in a bin of range k, in place
   auto keepInRange = [&](std::vector<std::uint32_t>& positions, Size k) {
     const auto& bin_slots = range_slots[k];
     Size kept = 0;
@@ -511,7 +676,8 @@ void FLASHGappedTaggerAlgorithm::search(const DeconvolvedSpectrum& dspec, double
         bitmaps[s].toUint32Array(result.data() + old);
       }
       // a range is narrower than the lightest residue, so a position is in one of its bins at most
-      if (range_slots[idx[0]].size() > 1) std::sort(result.begin(), result.end());
+      if (by_class) toPositions(result);
+      else if (range_slots[idx[0]].size() > 1) std::sort(result.begin(), result.end());
       Size kept = 0;
       for (std::uint32_t p : result)
       {
@@ -529,6 +695,7 @@ void FLASHGappedTaggerAlgorithm::search(const DeconvolvedSpectrum& dspec, double
       both = roaring::Roaring::fastunion(union_inputs.size(), union_inputs.data());
       result.resize((Size)both.cardinality());
       both.toUint32Array(result.data());
+      toPositions(result);
       return;
     }
     const auto [lo0, hi0] = ranges[idx[0]];
@@ -573,6 +740,7 @@ void FLASHGappedTaggerAlgorithm::search(const DeconvolvedSpectrum& dspec, double
       k = 3;
     }
     for (; k < idx.size() && ! result.empty(); ++k) keepInRange(result, idx[k]);
+    toPositions(result);
   };
 
   for (int n = std::min(max_tag_size_, M); n >= min_tag_size_; --n)

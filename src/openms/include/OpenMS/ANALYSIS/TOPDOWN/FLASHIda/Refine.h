@@ -37,7 +37,7 @@
 #include <OpenMS/config.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/FragmentAnalysis.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/RefineSettings.h>
-#include <OpenMS/DATASTRUCTURES/String.h>
+#include <OpenMS/DATASTRUCTURES/StringUtils.h>
 
 #include <cstdint>
 #include <optional>
@@ -83,7 +83,7 @@ namespace OpenMS
     /// The prefix series is the first prefix type (a/b/c) of @p ion_types, the suffix series the first
     /// suffix type (x/y/z); b and y when a side names none. Masses come from
     /// FragmentAnalysis::computePTMAdjustedFragmentMasses, so the residue arithmetic is the engine's.
-    static Ladder ladder(const String& sequence, const std::vector<std::string>& ion_types, const FixedModifications& fixed_mods = FixedModifications::none());
+    static Ladder ladder(const std::string& sequence, const std::vector<std::string>& ion_types, const FixedModifications& fixed_mods = FixedModifications::none());
 
     /// One detected level: a region of the Signal at or above the cut.
     struct Level
@@ -194,7 +194,7 @@ namespace OpenMS
     /// One MS3 scan of one discriminating mass: correct every mass by the run's MS3 mass offset @p run_offset_ppm
     /// (ADR-0081; no scan is calibrated on its own pieces), then test discriminating, shift-carrying pieces per path
     /// (decision 8).
-    static PieceVerdict pieceTest(const DeconvolvedSpectrum& ms3, const String& sequence, const Path& a, const Path& b,
+    static PieceVerdict pieceTest(const DeconvolvedSpectrum& ms3, const std::string& sequence, const Path& a, const Path& b,
                                   const Discriminating& target, double run_offset_ppm, double tight_ppm,
                                   const FixedModifications& fixed_mods = FixedModifications::none());
 

@@ -149,6 +149,12 @@ inline int FLASHTaggerAlgorithm::getIndex_(Size vertex) const
          / (max_tag_length_ + 1);
 }
 
+inline int FLASHTaggerAlgorithm::getLevel_(Size vertex) const
+{
+  return ((((int)vertex / (max_path_score_ - min_path_score_ + 1)) / (max_gap_count_ + 1)) / ((consider_diff_ion_jumps_ ? 1 : 0) + 1))
+         % (max_tag_length_ + 1);
+}
+
 void FLASHTaggerAlgorithm::constructDAG_(FLASHHelperClasses::DAG& dag,
                                          const std::vector<double>& mzs,
                                          const std::vector<int>& scores,
@@ -209,13 +215,13 @@ void FLASHTaggerAlgorithm::constructDAG_(FLASHHelperClasses::DAG& dag,
           //if (edge_aa_map_.find(end_index) == edge_aa_map_.end()) { edge_aa_map_[end_index] = std::map<int, std::vector<String>>(); }
           auto& e = edge_aa_map_[end_index];
 
-          if (e.find(current_index) == e.end()) { e[current_index] = std::vector<String>(); }
+          if (e.find(current_index) == e.end()) { e[current_index] = std::vector<std::string>(); }
 
           if (g == 0)
           {
             for (const auto& aa : aas)
             {
-              auto aaStr = n == 0 ? aa.toString() : aa.toString().toLower();
+              auto aaStr = n == 0 ? aa.toString() : StringUtils::toLowered(aa.toString());
               e[current_index].push_back(aaStr);
             }
           }
@@ -225,7 +231,7 @@ void FLASHTaggerAlgorithm::constructDAG_(FLASHHelperClasses::DAG& dag,
             {
               std::stringstream ss;
               for (const auto& aa : gap)
-                ss << aa.toString().toLower();
+                ss << StringUtils::toLowered(aa.toString());
               e[current_index].emplace_back(ss.str());
             }
           }
@@ -289,6 +295,29 @@ FLASHTaggerAlgorithm& FLASHTaggerAlgorithm::operator=(const FLASHTaggerAlgorithm
 
   DefaultParamHandler::operator=(rhs);
   return *this;
+}
+
+MassLadderAlgorithm& FLASHTaggerAlgorithm::getMassLadders()
+{
+  if (mass_ladders_ == nullptr) mass_ladders_ = std::make_unique<MassLadderAlgorithm>();
+  return *mass_ladders_;
+}
+
+MassLadderAlgorithm* FLASHTaggerAlgorithm::getReverseMassLadders()
+{
+  return reverse_mass_ladders_.get();
+}
+
+MassLadderAlgorithm& FLASHTaggerAlgorithm::createReverseMassLadders()
+{
+  reverse_mass_ladders_ = std::make_unique<MassLadderAlgorithm>();
+  return *reverse_mass_ladders_;
+}
+
+FLASHGappedTaggerAlgorithm& FLASHTaggerAlgorithm::getGappedTagger()
+{
+  if (gapped_tagger_ == nullptr) gapped_tagger_ = std::make_unique<FLASHGappedTaggerAlgorithm>();
+  return *gapped_tagger_;
 }
 
 void FLASHTaggerAlgorithm::setDefaultParams_()
@@ -455,7 +484,7 @@ void FLASHTaggerAlgorithm::generateTags_(const DeconvolvedSpectrum& dspec, doubl
 }
 
 void FLASHTaggerAlgorithm::updateTagSet_(std::set<FLASHHelperClasses::Tag>& tag_set,
-                                         std::map<String, std::vector<FLASHHelperClasses::Tag>>& seq_tag,
+                                         std::map<std::string, std::vector<FLASHHelperClasses::Tag>>& seq_tag,
                                          const std::vector<Size>& path,
                                          const std::vector<double>& mzs,
                                          const std::vector<int>& scores,
@@ -464,7 +493,7 @@ void FLASHTaggerAlgorithm::updateTagSet_(std::set<FLASHHelperClasses::Tag>& tag_
                                          int mode)
 {
   double flanking_mass = -1;
-  std::vector<String> seqs {""};
+  std::vector<std::string> seqs {""};
   std::vector<double> tag_mzs;
   std::vector<int> tag_scores;
   tag_mzs.reserve(path.size() - 1);
@@ -475,10 +504,13 @@ void FLASHTaggerAlgorithm::updateTagSet_(std::set<FLASHHelperClasses::Tag>& tag_
     int i1 = getIndex_(path[j - 1]); // c term side
     int i2 = getIndex_(path[j]);     // n term side
 
-    if (edge_aa_map_.find(i1) != edge_aa_map_.end() && edge_aa_map_[i1].find(i2) != edge_aa_map_[i1].end())
+    // a residue (or gap) edge lowers the level by one. The sink edge from the largest mass to a tag end keeps the level, so it is
+    // not decoded even if the two masses happen to differ by a residue mass.
+    if (getLevel_(path[j - 1]) == getLevel_(path[j]) + 1 && edge_aa_map_.find(i1) != edge_aa_map_.end()
+        && edge_aa_map_[i1].find(i2) != edge_aa_map_[i1].end())
     {
       auto& edge_aa = edge_aa_map_[i1];
-      std::vector<String> tmp_seqs;
+      std::vector<std::string> tmp_seqs;
       tmp_seqs.reserve(seqs.size() * edge_aa[i2].size());
       for (const auto& tmp_seq : seqs)
       {
@@ -512,7 +544,7 @@ void FLASHTaggerAlgorithm::updateTagSet_(std::set<FLASHHelperClasses::Tag>& tag_
 
   for (const auto& seq : seqs)
   {
-    String rev_seq = String(seq).reverse();
+    std::string rev_seq(seq.rbegin(), seq.rend());
     if (rev_seq == seq) continue; // exclude palindromic tags.
     auto iter = seq_tag.find(seq);
     bool pass = (mode != 2);
@@ -609,7 +641,7 @@ void FLASHTaggerAlgorithm::getTags_(const std::vector<double>& mzs, const std::v
   min_path_score_ = std::max(0, min_path_score_);
 
   std::set<FLASHHelperClasses::Tag> tagSet;
-  std::map<String, std::vector<FLASHHelperClasses::Tag>> seq_tag;
+  std::map<std::string, std::vector<FLASHHelperClasses::Tag>> seq_tag;
 
   for (int length = min_tag_length_; length <= max_tag_length_; length++)
   {
@@ -660,9 +692,9 @@ void FLASHTaggerAlgorithm::getTags_(const std::vector<double>& mzs, const std::v
   });
 }
 
-Size FLASHTaggerAlgorithm::find_with_X_(const std::string_view& A, const String& B, Size pos) // allow a single X. pos is in A
+Size FLASHTaggerAlgorithm::find_with_X_(const std::string_view& A, const std::string& B, Size pos) // allow a single X. pos is in A
 {
-  if (A.length() < B.length()) return String::npos;
+  if (A.length() < B.length()) return std::string::npos;
   for (size_t i = pos; i <= A.length() - B.length(); ++i)
   {
     bool match = true;
@@ -678,7 +710,7 @@ Size FLASHTaggerAlgorithm::find_with_X_(const std::string_view& A, const String&
     }
     if (match) { return i; }
   }
-  return String::npos;
+  return std::string::npos;
 }
 
 
@@ -783,7 +815,7 @@ double bestShiftScore(std::vector<ShiftCount>& counted, int* best_count)
 // length (more residue sums to land on, more tag positions to try): in a native spectrum with ~240 masses, decoys of 1000-1500
 // residues scored 77 on average vs 52 for those under 700, so long noise proteins outranked real ones.
 double FLASHTaggerAlgorithm::scoreShifts(const std::vector<double>& masses, const std::vector<double>& residue_sums, const double* shifts,
-                                         const double* flanks, Size count, double tol_ppm, double density_mass, int* best_count)
+                                         const double* flanks, Size count, double tol_ppm, double density_mass, int* best_count, int window)
 {
   if (best_count != nullptr) *best_count = 0;
   if (count == 0 || residue_sums.size() < 2) return 0.0;
@@ -801,7 +833,7 @@ double FLASHTaggerAlgorithm::scoreShifts(const std::vector<double>& masses, cons
     for (Size k = 0; k < masses.size(); k++)
     {
       const double target = masses[k] + shifts[j];
-      const double margin = tol_ppm * 1e-6 * (std::max(masses[k], target) + flanks[j]);
+      const double margin = tol_ppm * 1e-6 * (window == 2 ? std::max(std::abs(masses[k] - flanks[j]), 1000.0) : std::max(masses[k], target) + (window == 1 ? 0.0 : flanks[j]));
       if (target < -margin || target > protein_mass + margin) continue;
       lambda += std::min(1.0, 2.0 * margin * density);
       const double low = target - margin;
@@ -815,6 +847,62 @@ double FLASHTaggerAlgorithm::scoreShifts(const std::vector<double>& masses, cons
   }
   const double best = bestShiftScore(counted, best_count); // -log10 P
   return std::max(0.0, best - std::log10((double)count));
+}
+
+double FLASHTaggerAlgorithm::scoreShiftsUnified(const std::vector<double>& masses, const std::vector<double>& residue_sums, const double* shifts,
+                                                const double* flanks, Size count, double tol_ppm, const std::vector<double>& side_offsets,
+                                                double density_mass, int* best_count)
+{
+  if (best_count != nullptr) *best_count = 0;
+  if (count == 0 || residue_sums.size() < 2 || masses.empty() || side_offsets.empty()) return 0.0;
+  const double protein_mass = residue_sums.back();
+  const double spread = density_mass > 0 ? density_mass / protein_mass : 1.0; // fixed masses do not spread the positions
+  const double max_mass = masses.back();
+  double best = 0;
+  std::vector<Size> matched;
+  for (Size j = 0; j < count; j++)
+  {
+    for (Size r = 0; r < side_offsets.size(); r++) // the ion type of the tag's series
+    {
+      // positions in reach: residue sums that a mass of the series between 0 and the largest mass can equal
+      const double shift = shifts[j];
+      const auto first = std::lower_bound(residue_sums.begin(), residue_sums.end(), shift > 0 ? shift : 0.0);
+      const auto last = std::upper_bound(first, residue_sums.end(), max_mass + shift);
+      const long positions = last - first;
+      if (positions < 1) continue;
+      const double far = *(last - 1);
+      const double span = (far - std::max(shift, 0.0)) * spread;
+      if (! (span > 0)) continue;
+      matched.clear();
+      double weight = 0;
+      for (Size t = 0; t < side_offsets.size(); t++)
+      {
+        const double type_shift = shift - (side_offsets[t] - side_offsets[r]); // a mass of type t + type_shift is a residue sum
+        for (Size k = 0; k < masses.size(); k++)
+        {
+          if (k == 0 && t != r) continue; // mass 0, the terminus, belongs to the series
+          const double target = masses[k] + type_shift;
+          const double margin = tol_ppm * 1e-6 * (std::max(masses[k], target) + flanks[j]);
+          if (target < -margin || target > far + margin) continue;
+          weight += 2.0 * margin;
+          const auto it = std::lower_bound(residue_sums.begin(), residue_sums.end(), target - margin);
+          if (it == residue_sums.end() || *it > target + margin) continue;
+          matched.push_back((Size)(it - residue_sums.begin()));
+        }
+      }
+      if (matched.empty()) continue;
+      std::sort(matched.begin(), matched.end());
+      const int k_matched = (int)(std::unique(matched.begin(), matched.end()) - matched.begin());
+      const double lambda = (double)positions / span * weight;
+      const double log_p = -std::log10(std::max(boost::math::gamma_p((double)k_matched, std::max(lambda, 1e-12)), 1e-300));
+      if (log_p > best)
+      {
+        best = log_p;
+        if (best_count != nullptr) *best_count = k_matched;
+      }
+    }
+  }
+  return std::max(0.0, best - std::log10((double)(count * side_offsets.size())));
 }
 
 namespace
@@ -852,13 +940,13 @@ void FLASHTaggerAlgorithm::indexResidueSums(const std::vector<double>& residue_s
 // past at most two sums (no residue is lighter than 32 Da), without a branch that depends on the masses.
 double FLASHTaggerAlgorithm::scoreShifts(const std::vector<double>& masses, const std::vector<double>& residue_sums,
                                          const std::vector<std::uint32_t>& sum_index, const double* shifts, const double* flanks, Size count,
-                                         double tol_ppm, double density_mass, int* best_count)
+                                         double tol_ppm, double density_mass, int* best_count, int window)
 {
   // the index of other sums (not of the same size and maximum) is not used
   if (sum_index.empty() || residue_sums.size() < 2 || ! (residue_sums.back() >= 0 && residue_sums.back() < 1e12)
       || sum_index.size() != (Size)(residue_sums.back() * sum_bucket_inverse) + 1 || sum_index.back() >= residue_sums.size())
   {
-    return scoreShifts(masses, residue_sums, shifts, flanks, count, tol_ppm, density_mass, best_count);
+    return scoreShifts(masses, residue_sums, shifts, flanks, count, tol_ppm, density_mass, best_count, window);
   }
   if (best_count != nullptr) *best_count = 0;
   if (count == 0) return 0.0;
@@ -877,7 +965,7 @@ double FLASHTaggerAlgorithm::scoreShifts(const std::vector<double>& masses, cons
     for (Size k = 0; k < masses.size(); k++)
     {
       const double target = masses[k] + shifts[j];
-      const double margin = tol_ppm * 1e-6 * (std::max(masses[k], target) + flanks[j]);
+      const double margin = tol_ppm * 1e-6 * (window == 2 ? std::max(std::abs(masses[k] - flanks[j]), 1000.0) : std::max(masses[k], target) + (window == 1 ? 0.0 : flanks[j]));
       if (target < -margin || target > protein_mass + margin) continue;
       lambda += std::min(1.0, 2.0 * margin * density);
       const double low = target - margin;
@@ -944,10 +1032,10 @@ namespace
 // The internal mass of the residues [begin, end) of @p seq without its X, as AASequence::fromString() of them gives it with
 // getMonoWeight(Residue::Internal) when all are one-letter codes A-Z of residues (each ResidueDB::getResidue(char), their masses added to 0
 // in sequence order): the same additions in the same order, without parsing. False if another character is among them (AASequence then).
-bool sumInternalMasses(const String& seq, Size begin, Size end, double& sum, Size& count, const FixedModifications& fixed_mods)
+bool sumInternalMasses(const std::string& seq, Size begin, Size end, double& sum, Size& count, const FixedModifications& fixed_mods)
 {
   static const ResidueDB* rdb = ResidueDB::getInstance();
-  static const Residue* unknown = rdb->getResidue(String("X"));
+  static const Residue* unknown = rdb->getResidue(std::string("X"));
   sum = 0;
   count = 0;
   for (Size i = begin; i < end; i++)
@@ -967,7 +1055,7 @@ bool sumInternalMasses(const String& seq, Size begin, Size end, double& sum, Siz
 void FLASHTaggerAlgorithm::fillMatchedPositionsAndFlankingMassDiffs(std::vector<int>& positions,
                                                                    std::vector<double>& masses,
                                                                    double flanking_mass_tol,
-                                                                   const String& seq, //
+                                                                   const std::string& seq, //
                                                                    const FLASHHelperClasses::Tag& tag,
                                                                    const std::vector<std::pair<int, double>>* fixed, const FixedModifications& fixed_mods)
 {
@@ -984,10 +1072,10 @@ void FLASHTaggerAlgorithm::fillMatchedPositionsAndFlankingMassDiffs(std::vector<
   std::vector<int> indices;
   const auto& tagseq = tag.getUppercaseSequence();
   // without X in the protein, find_with_X_ finds exact matches only
-  const bool with_x = seq.find('X') != String::npos;
+  const bool with_x = seq.find('X') != std::string::npos;
   auto findTag = [&](Size from) { return with_x ? find_with_X_(seq, tagseq, from) : seq.find(tagseq, from); };
   Size pos = findTag(0);
-  while (pos != String::npos)
+  while (pos != std::string::npos)
   {
     double delta_mass = - flanking_mass_tol - 1;
 

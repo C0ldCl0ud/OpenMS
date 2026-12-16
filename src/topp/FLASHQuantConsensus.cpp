@@ -10,8 +10,8 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/PeakGroup.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/SpectralDeconvolution.h>
 #include <OpenMS/APPLICATIONS/TOPPBase.h>
+#include <OpenMS/DATASTRUCTURES/ListUtils.h>
 #include <OpenMS/FORMAT/MzMLFile.h>
-#include <QFileInfo>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,7 +34,8 @@ using namespace std;
   and every matched feature measured the same way in every run from its raw signal, with match between runs.
 
   Input: the MS1 mzML files and the FLASHDeconv feature tsv files (-out) of the runs. The retention times of each run are aligned to the
-  first run by the features most runs share; features of the same mass (10 ppm, or one isotope apart) and aligned apex (1 min) form a
+  first run by an offset curve along the gradient (offsets up to 30 min; features paired by mass alone, the curve the path of the most
+  pairs, chance pairs spread over all offsets); features of the same mass (10 ppm, or one isotope apart) and aligned apex (1 min) form a
   consensus feature. A consensus feature detected in at least -min_run_fraction of the runs is measured in every run, in its window (the
   aligned apex mapped into the run, +- half its median width): it is there if a raw mass trace at one of its charges (the median range
   of its detections) and core isotopes lies within 10 ppm with its apex in the window, and its value is then the raw signal of all those
@@ -66,8 +67,9 @@ using namespace std;
   ones (status mbr_id); they add few values. A transfer with a raw abundance whose run identifies its mass in its window (within three
   times the median mass error of the identifications of the detected features; FLASHDeconv's tolerance if none is identified) is
   identified. The identified transfers have an FDR of their own: the decoy masses the runs identify the same way (of all the transfers)
-  over the identified transfers. Within -mbr_fdr, they are kept with the status mbr_id, whatever FLASHDeconv's evidence, and leave the
-  targets of the other transfers; else they are judged like the others. The other transfers are judged by FLASHDeconv's evidence
+  over the identified transfers. They are kept up to the largest |mass error| at which the decoy masses identified the same way stay
+  within -mbr_fdr, with the status mbr_id, whatever FLASHDeconv's evidence, and leave the targets of the other transfers; the
+  identified transfers above that error (all of them if no error passes) are judged like the others. The other transfers are judged by FLASHDeconv's evidence
   against all the decoys, as without identifications but without the identified transfers among their targets: their q-values are
   never lower than without identifications (at a strict -mbr_fdr, a few fewer pass), so the identifications never let another
   transfer through. What they give (PXD042169, -mbr_fdr 0.01): MS2 is acquired and identified on strong signals, which FLASHDeconv's
@@ -75,6 +77,9 @@ using namespace std;
   (SpikeIn 23420 -> 23438, ProteomeMix 17218 -> 17244). An mbr_id value is a little more exact than an mbr one (SpikeIn, E. coli,
   median |log2 error| 0.10 vs 0.18; off by more than 2-fold 0.1% vs 2.6%, detected values 1.3%); mbr_id is 5% of the kept transfers.
   It costs a FLASHTnT search of every run. -mbr_min_score keeps only the mbr transfers of at least that Qscore2D.
+  -out_id (with -in_id) writes which PrSMs identify each consensus feature, in detected runs and transfers alike, so that the values
+  can be read per proteoform or protein; a PrSM identifies a feature when its proteoform mass (not its precursor mass) is the feature's
+  mass, so PrSMs without a proteoform mass identify none; it changes no value.
 */
 
 // We do not want this class to show up in the docu:
@@ -83,11 +88,23 @@ using namespace std;
 class TOPPFLASHQuantConsensus : public TOPPBase
 {
 public:
-  TOPPFLASHQuantConsensus() : TOPPBase("FLASHQuantConsensus", "Quantification of FLASHDeconv features across runs, with match between runs.", false)
+  TOPPFLASHQuantConsensus() : TOPPBase("FLASHQuantConsensus", "Quantification of FLASHDeconv features across runs, with match between runs.")
   {
   }
 
 protected:
+  /// the file name without its path and its last suffix (as QFileInfo::completeBaseName)
+  static std::string completeBaseName_(const std::string& path)
+  {
+#ifdef OPENMS_WINDOWSPLATFORM
+    const std::string name = path.substr(path.find_last_of("\\/") + 1);
+#else
+    const std::string name = path.substr(path.find_last_of('/') + 1);
+#endif
+    const auto dot = name.rfind('.');
+    return dot == std::string::npos ? name : name.substr(0, dot);
+  }
+
   struct Feature
   {
     double mass, apex, start, end, aligned; // minutes
@@ -102,16 +119,21 @@ protected:
 
   void registerOptionsAndFlags_() override
   {
-    registerInputFileList_("in", "<files>", {}, "MS1 mzML files of the runs (as given to FLASHDeconv), centroided.", true);
-    setValidFormats_("in", ListUtils::create<String>("mzML"));
+    registerInputFileList_("in", "<files>", {},
+                           "The runs as given to FLASHDeconv: mzML files (centroided), or Thermo .raw files (recognised by their extension; read "
+                           "with Thermo's peak picking, as ThermoRawFileParser converts them by default; needs OpenMS built with WITH_THERMO_RAW and "
+                           "the .NET 8 runtime), or Bruker timsTOF .d directories or zipped ones (.d.zip; recognised by their names; read with "
+                           "OpenMS's timsTOF reader, summed over the ion mobility scans and centroided, as FLASHDeconv reads them; needs OpenMS "
+                           "built with WITH_OPENTIMS, the default).", true);
+    setValidFormats_("in", ListUtils::create<std::string>("mzML,raw,d"));
     registerInputFileList_("in_feature", "<files>", {}, "FLASHDeconv feature tsv files (-out) of the runs, in the order of -in.", true);
-    setValidFormats_("in_feature", ListUtils::create<String>("tsv"));
+    setValidFormats_("in_feature", ListUtils::create<std::string>("tsv"));
     registerOutputFile_("out", "<file>", "", "Consensus feature tsv: per feature its mass, aligned apex and charges, and per run (named by the base name of its "
                         "-in file; a name two inputs share gets the run's position appended, _1, _2, ...) its abundance, "
                         "status (detected; mbr: a match between runs; mbr_id: one the run identifies, -in_id; or nan) and, for a match between "
-                        "runs, its score (FLASHDeconv's Qscore2D of the mass, see above) and q-value (for mbr_id, that of the identified "
-                        "transfers).", true);
-    setValidFormats_("out", ListUtils::create<String>("tsv"));
+                        "runs, its score (FLASHDeconv's Qscore2D of the mass, see above) and q-value (for mbr_id, the FDR of the identified transfers "
+                        "up to the mass-error cutoff).", true);
+    setValidFormats_("out", ListUtils::create<std::string>("tsv"));
     registerDoubleOption_("min_run_fraction", "<fraction>", 0.25, "Consensus features detected in at least this fraction of the runs are quantified in every run "
                           "(where not detected, by match between runs at -mbr_fdr). Lower values quantify more features, but their many weak transfers "
                           "raise the score threshold of all transfers (PXD042169: 0.25 doubled the quantified features over 0.5 at the same accuracy; "
@@ -123,7 +145,7 @@ protected:
                         "the feature's own mass error where detected (the reference of the mass errors) and its median abundance where detected; "
                         "fields not computed (no evidence with -mbr_fdr < 0, no decoy for a detected run) are empty. With -in_id, also whether the "
                         "run identifies the mass (Identified) and the decoy mass (DecoyIdentified) of a transfer.", false, true);
-    setValidFormats_("out_mbr_detail", ListUtils::create<String>("tsv"));
+    setValidFormats_("out_mbr_detail", ListUtils::create<std::string>("tsv"));
     registerDoubleOption_("mbr_fdr", "<fdr>", 0.01, "Match between runs: values are kept up to this FDR (target-decoy, see above); 1 keeps every "
                           "value, a negative value switches match between runs off (NaN where not detected).", false);
     registerInputFileList_("in_id", "<files>", {}, "Optional: FLASHTnT PrSM tsv files (-out_prsm) of the runs, in the order of -in. They mark the "
@@ -132,12 +154,20 @@ protected:
                            "than 2-fold: mbr_id 0.1%, mbr 2.6%, detected 1.3%). A transfer whose run identifies its mass (a PrSM in its window: target protein, not a decoy precursor, proteoform q-value <= -id_fdr; its "
                            "precursor mass equal to the transfer's, or one isotope off, within three times the median error of the identifications "
                            "of the features where detected; FLASHDeconv's tolerance if none is identified) and with a raw abundance is kept "
-                           "with the status mbr_id, whatever FLASHDeconv's evidence, if the identified transfers pass -mbr_fdr as a class: the "
-                           "decoy masses identified the same way over the identified transfers; else they are judged like the others. The "
+                           "with the status mbr_id, whatever FLASHDeconv's evidence, up to the largest |mass error| at which the decoy masses "
+                           "identified the same way stay within -mbr_fdr of the identified transfers; those above it are judged like the others. The "
                            "other transfers are judged by FLASHDeconv's evidence without the kept identified ones among their targets: their "
                            "q-values are never lower than without identifications. Needs a FLASHTnT search of every run, with q-values (a "
                            "database with decoys). Without it, nothing changes.", false);
-    setValidFormats_("in_id", ListUtils::create<String>("tsv"));
+    setValidFormats_("in_id", ListUtils::create<std::string>("tsv"));
+    registerOutputFile_("out_id", "<file>", "", "With -in_id: the identifications of the consensus features. One row per PrSM of -in_id "
+                        "(target protein, not a decoy precursor, proteoform q-value <= -id_fdr) assigned to a consensus feature: the PrSM lies "
+                        "in the feature's window in its run and its proteoform mass is the feature's mass, or one isotope off, within "
+                        "FLASHDeconv's tolerance (a PrSM without a proteoform mass is not assigned) (the nearest feature if several qualify). Columns: ConsensusIndex, Run (as in -out), the "
+                        "PrSM's PrSMIndex, Scan, RetentionTime, ProteinAccession, ProteinDescription, ProteoformIndex, Proforma, "
+                        "ProteoformMass, PrecursorMass, ProteoformLevelQvalue, and the MassErrorPPM of the match (nearest isotope). "
+                        "Detected runs and transfers alike; a feature without a row is not identified. Without it, nothing changes.", false);
+    setValidFormats_("out_id", ListUtils::create<std::string>("tsv"));
     registerDoubleOption_("id_fdr", "<q-value>", 0.01, "With -in_id: the PrSMs used, by their proteoform-level q-value.", false);
     registerDoubleOption_("mbr_min_score", "<score>", 0.0, "Match between runs: transfers other than mbr_id (status mbr) are kept only with a "
                           "score (Qscore2D) at least this, besides -mbr_fdr; mbr_id ones always pass. The FDR says that the mass is "
@@ -153,66 +183,110 @@ protected:
   /// the identified masses of a FLASHTnT PrSM tsv, (retention time in s, mass), by retention time: target PrSMs (no DECOY accession, no
   /// decoy precursor) whose proteoform-level q-value is at most @p id_fdr (-1, a q-value not computed, is not used; counted in
   /// @p without_q); the mass is the precursor mass FLASHDeconv measured (the proteoform mass when there is none)
-  std::vector<std::pair<double, double>> readIdentifications_(const String& file, double id_fdr, Size& without_q) const
+  std::vector<std::pair<double, double>> readIdentifications_(const std::string& file, double id_fdr, Size& without_q) const
   {
     without_q = 0;
     std::ifstream in(file);
     std::string line;
     std::getline(in, line);
-    std::vector<String> header;
-    String(line).split('\t', header);
-    std::map<String, Size> col;
-    for (Size i = 0; i < header.size(); ++i) col[header[i].trim()] = i;
-    for (const String& c : {"RetentionTime", "ProteinAccession", "PrecursorMass", "ProteoformMass", "ProteoformLevelQvalue"})
+    std::vector<std::string> header;
+    StringUtils::split(line, '\t', header);
+    std::map<std::string, Size> col;
+    for (Size i = 0; i < header.size(); ++i) col[StringUtils::trim(header[i])] = i;
+    for (const std::string& c : {"RetentionTime", "ProteinAccession", "PrecursorMass", "ProteoformMass", "ProteoformLevelQvalue"})
     {
-      if (col.find(c) == col.end()) throw Exception::ParseError(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, file, String("no column ") + c);
+      if (col.find(c) == col.end()) throw Exception::ParseError(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, file, std::string("no column ") + c);
     }
     const auto decoy_weight = col.find("DecoyPrecursorWeight");
     std::vector<std::pair<double, double>> ids;
     while (std::getline(in, line))
     {
-      std::vector<String> v;
-      String(line).split('\t', v);
-      if (v.size() < header.size() || v[col["ProteinAccession"]].hasSubstring("DECOY")) continue;
+      std::vector<std::string> v;
+      StringUtils::split(line, '\t', v);
+      if (v.size() < header.size() || StringUtils::hasSubstring(v[col["ProteinAccession"]], "DECOY")) continue;
       // a decoy precursor PrSM keeps its target protein's accession (FLASHTnT -tnt:decoy_precursor with -tnt:keep_decoy)
-      if (decoy_weight != col.end() && !v[decoy_weight->second].trim().empty() && v[decoy_weight->second].toDouble() != 0) continue;
-      const double q = v[col["ProteoformLevelQvalue"]].trim().toDouble();
+      if (decoy_weight != col.end() && !StringUtils::trim(v[decoy_weight->second]).empty() && StringUtils::toDouble(v[decoy_weight->second]) != 0) continue;
+      const double q = StringUtils::toDouble(StringUtils::trim(v[col["ProteoformLevelQvalue"]]));
       if (q < 0) { ++without_q; continue; }
       if (q > id_fdr) continue;
-      double mass = v[col["PrecursorMass"]].toDouble();
-      if (!(mass > 0)) mass = v[col["ProteoformMass"]].toDouble();
-      if (mass > 0) ids.emplace_back(v[col["RetentionTime"]].toDouble(), mass);
+      double mass = StringUtils::toDouble(v[col["PrecursorMass"]]);
+      if (!(mass > 0)) mass = StringUtils::toDouble(v[col["ProteoformMass"]]);
+      if (mass > 0) ids.emplace_back(StringUtils::toDouble(v[col["RetentionTime"]]), mass);
     }
     std::sort(ids.begin(), ids.end());
     return ids;
   }
 
+  /// a PrSM of a FLASHTnT PrSM tsv, as -out_id reports it
+  struct PrSM
+  {
+    double rt, mass; // seconds; the proteoform mass
+    std::vector<std::string> fields; // PrSMIndex, Scan, RetentionTime, ProteinAccession, ProteinDescription, ProteoformIndex, Proforma, ProteoformMass, PrecursorMass, ProteoformLevelQvalue
+  };
+
+  /// the PrSMs of a FLASHTnT PrSM tsv that -out_id assigns: those readIdentifications_ uses (target protein, not a decoy precursor,
+  /// proteoform-level q-value in [0, @p id_fdr]) that have a proteoform mass, with the columns -out_id reports (empty where the file has no such column)
+  std::vector<PrSM> readPrSMs_(const std::string& file, double id_fdr) const
+  {
+    static const std::vector<std::string> reported = {"PrSMIndex", "Scan", "RetentionTime", "ProteinAccession", "ProteinDescription", "ProteoformIndex",
+                                                 "Proforma", "ProteoformMass", "PrecursorMass", "ProteoformLevelQvalue"};
+    std::ifstream in(file);
+    std::string line;
+    std::getline(in, line);
+    std::vector<std::string> header;
+    StringUtils::split(line, '\t', header);
+    std::map<std::string, Size> col;
+    for (Size i = 0; i < header.size(); ++i) col[StringUtils::trim(header[i])] = i;
+    const auto decoy_weight = col.find("DecoyPrecursorWeight");
+    std::vector<PrSM> prsms;
+    while (std::getline(in, line))
+    {
+      std::vector<std::string> v;
+      StringUtils::split(line, '\t', v);
+      if (v.size() < header.size() || StringUtils::hasSubstring(v[col["ProteinAccession"]], "DECOY")) continue;
+      if (decoy_weight != col.end() && !StringUtils::trim(v[decoy_weight->second]).empty() && StringUtils::toDouble(v[decoy_weight->second]) != 0) continue;
+      const double q = StringUtils::toDouble(StringUtils::trim(v[col["ProteoformLevelQvalue"]]));
+      if (q < 0 || q > id_fdr) continue;
+      // the proteoform mass: a PrSM without one (-1) names no mass, and its precursor mass may be another ion's
+      const double mass = StringUtils::toDouble(v[col["ProteoformMass"]]);
+      if (!(mass > 0)) continue;
+      PrSM p{StringUtils::toDouble(v[col["RetentionTime"]]), mass, {}};
+      for (const auto& c : reported)
+      {
+        const auto it = col.find(c);
+        p.fields.push_back(it == col.end() ? std::string("") : StringUtils::trimmed(v[it->second]));
+      }
+      prsms.push_back(p);
+    }
+    return prsms;
+  }
+
   /// the FLASHDeconv MS1 features of a feature tsv, and in @p source the mzML it was made from (its FileName column; empty without rows)
-  std::vector<Feature> readFeatures_(const String& file, String& source) const
+  std::vector<Feature> readFeatures_(const std::string& file, std::string& source) const
   {
     source.clear();
     std::ifstream in(file);
     std::string line;
     std::getline(in, line);
-    std::vector<String> header;
-    String(line).split('\t', header);
-    std::map<String, Size> col;
+    std::vector<std::string> header;
+    StringUtils::split(line, '\t', header);
+    std::map<std::string, Size> col;
     for (Size i = 0; i < header.size(); ++i) col[header[i]] = i;
-    for (const String& c : {"MSLevel", "MonoisotopicMass", "StartRetentionTime", "EndRetentionTime", "ApexRetentionTime", "MinCharge", "MaxCharge"})
+    for (const std::string& c : {"MSLevel", "MonoisotopicMass", "StartRetentionTime", "EndRetentionTime", "ApexRetentionTime", "MinCharge", "MaxCharge"})
     {
-      if (col.find(c) == col.end()) throw Exception::ParseError(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, file, String("no column ") + c);
+      if (col.find(c) == col.end()) throw Exception::ParseError(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, file, std::string("no column ") + c);
     }
     const auto decoy_col = col.find("IsDecoy"); // decoy features (FLASHDeconv with FDR reporting) are not features
     std::vector<Feature> features;
     while (std::getline(in, line))
     {
-      std::vector<String> v;
-      String(line).split('\t', v);
+      std::vector<std::string> v;
+      StringUtils::split(line, '\t', v);
       if (source.empty() && col.find("FileName") != col.end() && v.size() > col["FileName"]) source = v[col["FileName"]];
       if (v.size() < header.size() || v[col["MSLevel"]] != "1" || (decoy_col != col.end() && v[decoy_col->second] != "0")) continue;
-      features.push_back({v[col["MonoisotopicMass"]].toDouble(), v[col["ApexRetentionTime"]].toDouble(), v[col["StartRetentionTime"]].toDouble(),
-                          v[col["EndRetentionTime"]].toDouble(), v[col["ApexRetentionTime"]].toDouble(), v[col["MinCharge"]].toInt(),
-                          v[col["MaxCharge"]].toInt()});
+      features.push_back({StringUtils::toDouble(v[col["MonoisotopicMass"]]), StringUtils::toDouble(v[col["ApexRetentionTime"]]), StringUtils::toDouble(v[col["StartRetentionTime"]]),
+                          StringUtils::toDouble(v[col["EndRetentionTime"]]), StringUtils::toDouble(v[col["ApexRetentionTime"]]), StringUtils::toInt32(v[col["MinCharge"]]),
+                          StringUtils::toInt32(v[col["MaxCharge"]])});
     }
     return features;
   }
@@ -377,24 +451,165 @@ protected:
     return 0.5 * (v[h] + *std::max_element(v.begin(), v.begin() + h));
   }
 
-  /// the retention time offset of a run to the first one at retention time @p rt: the median offset of the anchor features within 2 min
+  /// the retention time offset of a run to the first one at retention time @p rt: the median offset of the anchor features within 2 min;
+  /// with none there, interpolated linearly between the medians of the (up to 5) nearest anchors on either side, or the nearest side's
+  /// median at the ends of the gradient
   static double offset_(const std::vector<std::pair<double, double>>& anchors, double rt)
   {
+    if (anchors.empty()) return 0;
     const auto lo = std::lower_bound(anchors.begin(), anchors.end(), std::make_pair(rt - 2.0, -1e300));
     const auto hi = std::upper_bound(anchors.begin(), anchors.end(), std::make_pair(rt + 2.0, 1e300));
     std::vector<double> v;
     for (auto it = lo; it != hi; ++it) v.push_back(it->second);
-    if (v.empty())
+    if (!v.empty()) return median_(v);
+    // lo == hi: anchors before lo are left of rt, from lo on right of it
+    const auto side = [](auto first, auto last, double& at) {
+      std::vector<double> o, t;
+      for (auto it = first; it != last; ++it) { o.push_back(it->second); t.push_back(it->first); }
+      at = median_(t);
+      return median_(o);
+    };
+    const Size left = lo - anchors.begin(), right = anchors.end() - lo;
+    double tl = 0, tr = 0;
+    if (left == 0) return side(lo, lo + std::min<Size>(5, right), tr);
+    if (right == 0) return side(lo - std::min<Size>(5, left), lo, tl);
+    const double ol = side(lo - std::min<Size>(5, left), lo, tl), orr = side(lo, lo + std::min<Size>(5, right), tr);
+    return tr > tl ? ol + (orr - ol) * (rt - tl) / (tr - tl) : 0.5 * (ol + orr);
+  }
+
+  /// the anchors of run @p r to run 0: (apex in run r, offset to run 0), sorted by apex. Features pair up by mass alone (sameMass_) with
+  /// apexes up to 30 min apart, each pair weighted by 1 / the larger number of features of that mass the two runs have within those 30 min
+  /// (abundant proteoforms elute in several features). Over 2-min bins of run 0's retention time, a pair votes for its offset +- 0.5 min
+  /// (0.1-min grid); the offset curve is the path through the bins with the most votes whose offset changes by at most 1 min from bin to
+  /// bin (dynamic programming). A bin counts only when its best offset has at least 3 votes and 5x the chance votes (the bin's pairs spread
+  /// evenly over the 60-min offset range, 1 min wide); the anchors are the pairs within 0.5 min of the curve in those bins, one per feature
+  /// of either run (the one closest to the curve). Offsets of chance pairs spread over the range; those of the true pairs lie on the curve.
+  struct AlignmentStats { Size pairs = 0, unique_pairs = 0, bins = 0, informative_bins = 0; double largest_gap = 0, min_offset = 0, max_offset = 0; };
+  static std::vector<std::pair<double, double>> alignRun_(const std::vector<Feature>& ref, const std::vector<Feature>& run, AlignmentStats& st)
+  {
+    constexpr double max_offset = 30.0, bin_width = 2.0, grid = 0.1, vote_half = 0.5, max_step = 1.0, anchor_tol = 0.5;
+    const double iso = Constants::ISOTOPE_MASSDIFF_55K_U;
+    std::vector<std::pair<double, Size>> by_mass; // run 0 features by mass
+    for (Size i = 0; i < ref.size(); ++i) by_mass.emplace_back(ref[i].mass, i);
+    std::sort(by_mass.begin(), by_mass.end());
+    std::vector<std::pair<double, Size>> run_by_mass;
+    for (Size j = 0; j < run.size(); ++j) run_by_mass.emplace_back(run[j].mass, j);
+    std::sort(run_by_mass.begin(), run_by_mass.end());
+    // the features of @p fs (by mass) of the same mass as m with apex within max_offset of t
+    const auto partners = [&](const std::vector<std::pair<double, Size>>& sorted, const std::vector<Feature>& fs, double m, double t) {
+      std::vector<Size> out;
+      const double w = iso + 20e-6 * m;
+      for (auto it = std::lower_bound(sorted.begin(), sorted.end(), std::make_pair(m - w, (Size)0)); it != sorted.end() && it->first <= m + w; ++it)
+      {
+        if (sameMass_(m, it->first) && std::abs(fs[it->second].apex - t) <= max_offset) out.push_back(it->second);
+      }
+      return out;
+    };
+    struct Pair { double t0, offset, weight; Size i, j; };
+    std::vector<Pair> pairs;
+    for (Size j = 0; j < run.size(); ++j)
     {
-      for (const auto& a : anchors) v.push_back(a.second);
+      const auto p0 = partners(by_mass, ref, run[j].mass, run[j].apex);
+      for (Size i : p0)
+      {
+        const Size n = std::max(p0.size(), partners(run_by_mass, run, ref[i].mass, ref[i].apex).size());
+        pairs.push_back({ref[i].apex, run[j].apex - ref[i].apex, 1.0 / n, i, j});
+        if (n == 1) ++st.unique_pairs;
+      }
     }
-    return median_(v);
+    st.pairs = pairs.size();
+    if (pairs.empty()) return {};
+    double tmin = 1e300, tmax = -1e300;
+    for (const auto& p : pairs) { tmin = std::min(tmin, p.t0); tmax = std::max(tmax, p.t0); }
+    const Size nb = (Size)((tmax - tmin) / bin_width) + 1, ng = (Size)std::lround(2 * max_offset / grid) + 1;
+    const int half = (int)std::lround(vote_half / grid), step = (int)std::lround(max_step / grid);
+    st.bins = nb;
+    std::vector<std::vector<double>> hist(nb, std::vector<double>(ng, 0.0));
+    std::vector<double> bin_weight(nb, 0.0);
+    const auto bin_of = [&](double t) { return std::min(nb - 1, (Size)((t - tmin) / bin_width)); };
+    const auto cell_of = [&](double o) { return (int)std::lround((o + max_offset) / grid); };
+    for (const auto& p : pairs)
+    {
+      const Size b = bin_of(p.t0);
+      hist[b][cell_of(p.offset)] += p.weight;
+      bin_weight[b] += p.weight;
+    }
+    // votes: per bin and offset, the weight of the pairs within +- vote_half; a bin informative if its best offset passes the chance rule
+    std::vector<std::vector<double>> votes(nb, std::vector<double>(ng, 0.0));
+    std::vector<bool> informative(nb, false);
+    for (Size b = 0; b < nb; ++b)
+    {
+      double run_sum = 0;
+      for (int g = -half; g < (int)ng + half; ++g)
+      {
+        if (g + half < (int)ng) run_sum += hist[b][g + half];
+        if (g - half - 1 >= 0) run_sum -= hist[b][g - half - 1];
+        if (g >= 0 && g < (int)ng) votes[b][g] = run_sum;
+      }
+      const double best = *std::max_element(votes[b].begin(), votes[b].end());
+      const double chance = bin_weight[b] * (2 * vote_half) / (2 * max_offset);
+      informative[b] = best >= 3.0 && best >= 5.0 * chance;
+      if (!informative[b]) std::fill(votes[b].begin(), votes[b].end(), 0.0);
+    }
+    // the path with the most votes, the offset changing by at most max_step per bin
+    std::vector<std::vector<double>> score(nb, std::vector<double>(ng, 0.0));
+    std::vector<std::vector<int>> from(nb, std::vector<int>(ng, -1));
+    score[0] = votes[0];
+    for (Size b = 1; b < nb; ++b)
+    {
+      for (int g = 0; g < (int)ng; ++g)
+      {
+        double best = -1;
+        int arg = g;
+        for (int h = std::max(0, g - step); h <= std::min((int)ng - 1, g + step); ++h)
+        {
+          // ties toward the smaller change of offset
+          if (score[b - 1][h] > best || (score[b - 1][h] == best && std::abs(h - g) < std::abs(arg - g))) { best = score[b - 1][h]; arg = h; }
+        }
+        score[b][g] = best + votes[b][g];
+        from[b][g] = arg;
+      }
+    }
+    std::vector<int> path(nb);
+    path[nb - 1] = (int)(std::max_element(score[nb - 1].begin(), score[nb - 1].end()) - score[nb - 1].begin());
+    for (Size b = nb - 1; b > 0; --b) path[b - 1] = from[b][path[b]];
+    // anchors: pairs on the curve in informative bins, one per feature of either run
+    std::vector<const Pair*> on;
+    for (const auto& p : pairs)
+    {
+      const Size b = bin_of(p.t0);
+      if (informative[b] && std::abs(p.offset - (path[b] * grid - max_offset)) <= anchor_tol) on.push_back(&p);
+    }
+    const auto dist = [&](const Pair* p) { return std::abs(p->offset - (path[bin_of(p->t0)] * grid - max_offset)); };
+    std::sort(on.begin(), on.end(), [&](const Pair* a, const Pair* b) { return dist(a) < dist(b); });
+    std::vector<bool> used0(ref.size(), false), used(run.size(), false);
+    std::vector<std::pair<double, double>> anchors;
+    for (const Pair* p : on)
+    {
+      if (used0[p->i] || used[p->j]) continue;
+      used0[p->i] = used[p->j] = true;
+      anchors.emplace_back(run[p->j].apex, p->offset);
+    }
+    std::sort(anchors.begin(), anchors.end());
+    double last = -1;
+    st.min_offset = 1e300; st.max_offset = -1e300;
+    for (Size b = 0; b < nb; ++b)
+    {
+      if (!informative[b]) continue;
+      ++st.informative_bins;
+      const double t = tmin + b * bin_width, o = path[b] * grid - max_offset;
+      st.min_offset = std::min(st.min_offset, o); st.max_offset = std::max(st.max_offset, o);
+      if (last >= 0) st.largest_gap = std::max(st.largest_gap, t - last - bin_width);
+      last = t;
+    }
+    if (st.informative_bins == 0) st.min_offset = st.max_offset = 0;
+    return anchors;
   }
 
   ExitCodes main_(int, const char**) override
   {
     const StringList in = getStringList_("in"), in_feature = getStringList_("in_feature");
-    const String out = getStringOption_("out");
+    const std::string out = getStringOption_("out");
     const double min_fraction = getDoubleOption_("min_run_fraction"), mbr_fdr = getDoubleOption_("mbr_fdr"), mbr_min_score = getDoubleOption_("mbr_min_score");
     if (in.size() != in_feature.size() || in.empty())
     {
@@ -407,16 +622,22 @@ protected:
       OPENMS_LOG_ERROR << "-in_id needs one file per run (as -in), or none" << endl;
       return ILLEGAL_PARAMETERS;
     }
+    const std::string out_id = getStringOption_("out_id");
+    if (!out_id.empty() && in_id.empty())
+    {
+      OPENMS_LOG_ERROR << "-out_id needs the identifications of the runs (-in_id)" << endl;
+      return ILLEGAL_PARAMETERS;
+    }
     const Size run_count = in.size();
     std::vector<std::vector<Feature>> runs(run_count);
     bool positive_mode = false, negative_mode = false;
     for (Size r = 0; r < run_count; ++r)
     {
-      String source;
+      std::string source;
       runs[r] = readFeatures_(in_feature[r], source);
       // the feature table names the mzML FLASHDeconv read: a different name hints at files given in another order than -in
       // (a path written on Windows has backslashes, which QFileInfo on other systems does not split at)
-      const auto base_name = [](String path) { path.substitute('\\', '/'); return QFileInfo(path.toQString()).completeBaseName(); };
+      const auto base_name = [](std::string path) { StringUtils::substitute(path, '\\', '/'); return completeBaseName_(path); };
       if (!source.empty() && base_name(source) != base_name(in[r]))
       {
         OPENMS_LOG_WARN << "Warning: " << in_feature[r] << " was made from " << source << ", not from " << in[r] << " (the files of -in and -in_feature pair up by their order)" << endl;
@@ -429,18 +650,29 @@ protected:
       return ILLEGAL_PARAMETERS;
     }
 
-    // retention time alignment to the first run: anchors are the features matched (3 min, unaligned) in >= 80% of the runs and the first
+    // retention time alignment to the first run (alignRun_): offsets up to 30 min that change along the gradient
     std::vector<std::vector<std::pair<double, double>>> anchors(run_count); // per run: (its apex, offset to the first run), by apex
-    for (const auto& c : match_(runs, false, 3.0))
+    for (Size r = 1; r < run_count; ++r)
     {
-      if (c.runs.size() < 0.8 * run_count || c.runs.count(0) == 0) continue;
-      const double ref = runs[0][c.runs.at(0)].apex;
-      for (const auto& [r, i] : c.runs) anchors[r].emplace_back(runs[r][i].apex, runs[r][i].apex - ref);
+      AlignmentStats st;
+      anchors[r] = alignRun_(runs[0], runs[r], st);
+      OPENMS_LOG_INFO << "Alignment of " << completeBaseName_(in[r]) << " to " << completeBaseName_(in[0]) << ": " << st.pairs << " mass pairs ("
+                      << st.unique_pairs << " of a mass unique in both runs), " << st.informative_bins << " of " << st.bins
+                      << " 2-min bins with an offset, " << anchors[r].size() << " anchors, offset " << st.min_offset << " to " << st.max_offset
+                      << " min, largest gap " << st.largest_gap << " min" << endl;
+      if (anchors[r].size() < 20 || st.largest_gap > 10.0)
+      {
+        OPENMS_LOG_WARN << "Warning: the alignment of " << in[r] << " rests on " << anchors[r].size() << " anchors with gaps up to " << st.largest_gap
+                        << " min; its retention times are interpolated there" << endl;
+      }
     }
+    // the same anchors by the first run's retention time, to map an aligned apex back into a run
+    std::vector<std::vector<std::pair<double, double>>> anchors_ref(run_count);
     for (Size r = 0; r < run_count; ++r)
     {
-      std::sort(anchors[r].begin(), anchors[r].end());
-      for (auto& f : runs[r]) f.aligned = anchors[r].empty() ? f.apex : f.apex - offset_(anchors[r], f.apex);
+      for (auto& f : runs[r]) f.aligned = f.apex - offset_(anchors[r], f.apex);
+      for (const auto& [t, o] : anchors[r]) anchors_ref[r].emplace_back(t - o, o);
+      std::sort(anchors_ref[r].begin(), anchors_ref[r].end());
     }
     std::vector<Consensus> cons = match_(runs, true, 1.0);
     std::vector<Consensus> kept;
@@ -526,14 +758,15 @@ protected:
     };
     // the MS1 spectra of the next run are read while a run is measured (reading is mostly waiting for the disk: ~1.8 of ~4.3 s per run)
     const auto load_run = [&in](Size r) {
-      MzMLFile mzml;
-      mzml.setLogType(ProgressLogger::NONE);
-      mzml.getOptions().setMSLevels({1});
+      PeakFileOptions options = MzMLFile().getOptions();
+      options.setMSLevels({1});
       PeakMap map;
-      mzml.load(in[r], map);
+      FLASHHelperClasses::loadExperiment(in[r], map, options, ProgressLogger::NONE);
       map.sortSpectra(true);
       return map;
     };
+    // -out_id: per run, the PrSMs assigned to a consensus feature: (consensus, |mass error| ppm, PrSM)
+    std::vector<std::vector<std::tuple<Size, double, PrSM>>> assigned(run_count);
     std::future<PeakMap> next_map = std::async(std::launch::async, load_run, (Size)0);
     for (Size r = 0; r < run_count; ++r)
     {
@@ -544,7 +777,7 @@ protected:
       for (Size k = 0; k < kept.size(); ++k)
       {
         const auto& s = summary[k];
-        const double center = (s.aligned + (anchors[r].empty() ? 0.0 : offset_(anchors[r], s.aligned))) * 60.0, half = s.half * 60.0;
+        const double center = (s.aligned + offset_(anchors_ref[r], s.aligned)) * 60.0, half = s.half * 60.0;
         targets.push_back({s.mass, center - half, center + half, s.zmin, s.zmax});
         owner.emplace_back(k, false);
         if (kept[k].runs.count(r) == 0 && mbr_fdr >= 0)
@@ -588,6 +821,40 @@ protected:
         if (ids.empty()) continue;
         const auto& target = targets[t];
         id_error[k][r][decoy ? 1 : 0] = id_match(ids, target.mass, target.rt_start, target.rt_end);
+      }
+      if (!out_id.empty())
+      {
+        // the features' windows in this run, by mass: each PrSM goes to the feature of the smallest |error| (nearest isotope) whose
+        // window holds it
+        std::vector<std::pair<double, Size>> by_mass; // (mass, target)
+        for (Size t = 0; t < targets.size(); ++t)
+        {
+          if (!owner[t].second) by_mass.emplace_back(targets[t].mass, t);
+        }
+        std::sort(by_mass.begin(), by_mass.end());
+        for (const PrSM& p : readPrSMs_(in_id[r], id_fdr))
+        {
+          double best = -1;
+          Size best_t = 0;
+          for (int i = -1; i <= 1; ++i)
+          {
+            const double m = p.mass - i * Constants::ISOTOPE_MASSDIFF_55K_U; // the feature's mass if the PrSM is i isotopes off
+            const double tol = m * fd_tol;
+            for (auto it = std::lower_bound(by_mass.begin(), by_mass.end(), std::make_pair(m - tol, (Size)0));
+                 it != by_mass.end() && it->first <= m + tol; ++it)
+            {
+              const auto& target = targets[it->second];
+              if (p.rt < target.rt_start || p.rt > target.rt_end) continue;
+              const double e = std::abs(m - target.mass) / target.mass * 1e6;
+              if (best < 0 || e < best)
+              {
+                best = e;
+                best_t = it->second;
+              }
+            }
+          }
+          if (best >= 0) assigned[r].emplace_back(owner[best_t].first, best, p);
+        }
       }
       OPENMS_LOG_INFO << "Run " << (r + 1) << " of " << run_count << ": " << targets.size() << " targets measured" << endl;
     }
@@ -648,7 +915,10 @@ protected:
     }
     // -in_id: the gate of the identifications' mass errors, three times the median error of those of the features where detected (true
     // identifications of the mass, nearly all: PXD042169 ProteomeMix median 0.34 ppm, 95% within 1.5 ppm; at FLASHDeconv's tolerance
-    // of 10 ppm, chance matches of a mass were ~2.6% of the identified transfers); FLASHDeconv's tolerance without any
+    // of 10 ppm, chance matches of a mass were ~2.6% of the identified transfers); FLASHDeconv's tolerance without any.
+    // At least the gate of the detected features: where FLASHTnT took its masses from the same FLASHDeconv build, a detection's
+    // identified mass is the feature's own mass (error 0, median 0 in 11 of 13 data sets), while a transfer's identified mass differs
+    // from the consensus mass by the spread between runs (the identified decoy masses pass the same gate, so their FDR still holds)
     if (!in_id.empty() && mbr_fdr >= 0)
     {
       std::vector<double> detected_errors;
@@ -659,7 +929,7 @@ protected:
           if (id_error[k][r][0] >= 0) detected_errors.push_back(id_error[k][r][0]);
         }
       }
-      const double id_gate = detected_errors.empty() ? fd_tol * 1e6 : 3 * median_(detected_errors);
+      const double id_gate = detected_errors.empty() ? fd_tol * 1e6 : std::max(3 * median_(detected_errors), mass_gate);
       for (Size k = 0; k < kept.size(); ++k)
       {
         for (Size r = 0; r < run_count; ++r)
@@ -678,9 +948,10 @@ protected:
       const bool passes = e.scans >= 3 ? error <= wide_gate : e.scans == 2 ? error <= mass_gate : (mass >= 8000 && e.qscore2d >= 0.5 && error <= mass_gate);
       return passes ? e.qscore2d : 0.0;
     };
-    // -in_id: the identified transfers (with a raw abundance) are a class with an FDR of its own: the decoy masses the runs identify (of
-    // all the transfers, with or without a raw abundance: the stricter count) over the identified transfers. Within -mbr_fdr, they are
-    // kept (mbr_id) and leave the targets of the other transfers; else they stay among them. The other transfers are scored against
+    // -in_id: the identified transfers (with a raw abundance) have an FDR of their own: the decoy masses the runs identify (of all the
+    // transfers, with or without a raw abundance: the stricter count) over the identified transfers, both up to an |mass error| cutoff.
+    // Those within the largest cutoff whose FDR stays within -mbr_fdr are kept (mbr_id) and leave the targets of the other transfers;
+    // the rest stay among them. The other transfers are scored against
     // all the decoys by FLASHDeconv's evidence, as without identifications (one null per transfer, so a few more nulls than targets: the
     // identifications never let another transfer through). Pooled with the others, the identified transfers (2-3% of the transfers of
     // PXD042169, nearly no nulls) would loosen the threshold of the others.
@@ -700,20 +971,55 @@ protected:
       }
     }
     const double id_q = id_targets > 0 ? std::min(1.0, (double)id_nulls / (double)id_targets) : 1.0;
-    const bool id_class = id_targets > 0 && id_q <= mbr_fdr;
+    // the |mass error| cutoff of the identified transfers: the largest error e (ties together) at which the decoy masses identified the
+    // same way with an error <= e over the identified transfers with an error <= e stay within -mbr_fdr; none kept if no e passes
+    double id_cut = -1;
+    Size cut_targets = 0, cut_nulls = 0;
+    {
+      std::vector<double> target_errors, null_errors;
+      for (Size k = 0; k < kept.size() && mbr_fdr >= 0; ++k)
+      {
+        for (Size r = 0; r < run_count; ++r)
+        {
+          if (kept[k].runs.count(r) > 0) continue;
+          if (is_identified(k, r)) target_errors.push_back(id_error[k][r][0]);
+          if (identified[k][r][1]) null_errors.push_back(id_error[k][r][1]);
+        }
+      }
+      std::sort(target_errors.begin(), target_errors.end());
+      std::sort(null_errors.begin(), null_errors.end());
+      for (Size i = 0; i < target_errors.size(); ++i)
+      {
+        if (i + 1 < target_errors.size() && target_errors[i + 1] == target_errors[i]) continue; // ties together
+        const Size targets = i + 1;
+        const Size nulls = std::upper_bound(null_errors.begin(), null_errors.end(), target_errors[i]) - null_errors.begin();
+        if ((double)nulls / (double)targets <= mbr_fdr)
+        {
+          id_cut = target_errors[i];
+          cut_targets = targets;
+          cut_nulls = nulls;
+        }
+      }
+    }
+    const bool id_class = id_cut >= 0;
+    const double id_cut_q = id_class ? (double)cut_nulls / (double)cut_targets : 1.0; // the q-value of a kept identified transfer
+    const auto kept_id = [&](Size k, Size r) { return id_class && is_identified(k, r) && id_error[k][r][0] <= id_cut; };
     for (Size k = 0; k < kept.size() && mbr_fdr >= 0; ++k)
     {
       for (Size r = 0; r < run_count; ++r)
       {
-        if (kept[k].runs.count(r) > 0 || (id_class && is_identified(k, r))) continue;
+        if (kept[k].runs.count(r) > 0 || kept_id(k, r)) continue;
         target_scores.push_back(score[k][r]);
       }
     }
     if (!in_id.empty() && mbr_fdr >= 0)
     {
       OPENMS_LOG_INFO << "Match between runs: identified transfers " << id_targets << ", identified decoy masses " << id_nulls
-                      << (id_targets == 0 ? String("")
-                          : String(": FDR ") + String(id_q) + (id_class ? " (kept: mbr_id)" : " (above -mbr_fdr: judged by FLASHDeconv's evidence like the others)"))
+                      << (id_targets == 0 ? std::string("")
+                          : std::string(": FDR ") + StringUtils::toStr(id_q) + "; |mass error| cutoff " + (id_class ? StringUtils::toStr(id_cut) + " ppm: "
+                            + StringUtils::toStr(cut_targets) + " identified transfers (kept: mbr_id), " + StringUtils::toStr(cut_nulls) + " decoy masses, FDR "
+                            + StringUtils::toStr((double)cut_nulls / (double)cut_targets) + "; the others judged by FLASHDeconv's evidence"
+                            : std::string("none within -mbr_fdr (all judged by FLASHDeconv's evidence like the others)")))
                       << endl;
     }
     // q-values: the FDR of a threshold T is (null scores >= T) / (target scores >= T) (one null per transfer); the q-value of a
@@ -749,7 +1055,7 @@ protected:
 
     }
 
-    const String detail_out = getStringOption_("out_mbr_detail");
+    const std::string detail_out = getStringOption_("out_mbr_detail");
     if (!detail_out.empty())
     {
       std::ofstream ds(detail_out);
@@ -772,7 +1078,7 @@ protected:
             // empty where not computed: no evidence with -mbr_fdr < 0, no decoy for a detected run
             const bool computed = mbr_fdr >= 0 && (kind == 0 || !detected);
             const auto& e = fd_evidence[k][r][kind];
-            if (kind == 1) ds << "\t" << (computed ? String(std::to_string(decoy_value[k][r])) : String(""));
+            if (kind == 1) ds << "\t" << (computed ? std::to_string(decoy_value[k][r]) : std::string(""));
             if (!computed)
             {
               ds << "\t\t\t\t";
@@ -780,12 +1086,12 @@ protected:
             }
             ds << "\t" << std::to_string(e.qscore2d) << "\t" << std::to_string(e.max_qscore) << "\t" << e.scans << "\t" << std::to_string(e.ppm);
           }
-          ds << "\t" << (mbr_fdr >= 0 ? String(std::to_string(reference[k])) : String("")) << "\t" << std::to_string(det_median);
+          ds << "\t" << (mbr_fdr >= 0 ? std::to_string(reference[k]) : std::string("")) << "\t" << std::to_string(det_median);
           // with -in_id, for a transfer: 1 if its run identifies the mass (its decoy mass) in its window
           if (!in_id.empty())
           {
             const bool id_computed = mbr_fdr >= 0 && !detected;
-            ds << "\t" << (id_computed ? String(identified[k][r][0] ? "1" : "0") : String("")) << "\t" << (id_computed ? String(identified[k][r][1] ? "1" : "0") : String(""));
+            ds << "\t" << (id_computed ? std::string(identified[k][r][0] ? "1" : "0") : std::string("")) << "\t" << (id_computed ? std::string(identified[k][r][1] ? "1" : "0") : std::string(""));
           }
           ds << "\n";
         }
@@ -797,14 +1103,14 @@ protected:
     os << "ConsensusIndex\tMonoisotopicMass\tApexRetentionTime\tMinCharge\tMaxCharge\tDetectedRuns";
     // the run names (file base names); a name two inputs share gets the run's position appended (_1, _2, ...), again while it equals
     // another run's name (run, run, run_2: run_1, run_2_2, run_2), so that no column repeats
-    std::vector<String> names;
-    for (const auto& f : in) names.push_back(QFileInfo(f.toQString()).completeBaseName());
+    std::vector<std::string> names;
+    for (const auto& f : in) names.push_back(completeBaseName_(f));
     {
       std::vector<bool> renamed(run_count, false);
       for (bool repeated = true; repeated;)
       {
         repeated = false;
-        std::map<String, Size> name_count;
+        std::map<std::string, Size> name_count;
         for (const auto& n : names) name_count[n]++;
         // first round: every run of a shared name; later: only the renamed ones (the names of the files stay)
         const bool first_round = std::none_of(renamed.begin(), renamed.end(), [](bool b) { return b; });
@@ -812,11 +1118,36 @@ protected:
         {
           if (name_count[names[r]] < 2) continue;
           if (!renamed[r] && !first_round) continue;
-          names[r] += "_" + String(r + 1);
+          names[r] += "_" + StringUtils::toStr(r + 1);
           renamed[r] = true;
           repeated = true;
         }
       }
+    }
+    if (!out_id.empty())
+    {
+      std::ofstream is(out_id);
+      is << "ConsensusIndex\tRun\tPrSMIndex\tScan\tRetentionTime\tProteinAccession\tProteinDescription\tProteoformIndex\tProforma\tProteoformMass"
+            "\tPrecursorMass\tProteoformLevelQvalue\tMassErrorPPM\n";
+      std::vector<std::tuple<Size, Size, Size>> order; // (consensus, run, position): by feature, then run, in the PrSM file's order
+      for (Size r = 0; r < run_count; ++r)
+      {
+        for (Size i = 0; i < assigned[r].size(); ++i) order.emplace_back(std::get<0>(assigned[r][i]), r, i);
+      }
+      std::sort(order.begin(), order.end());
+      Size identified_features = 0;
+      for (Size i = 0; i < order.size(); ++i)
+      {
+        const auto [k, r, pos] = order[i];
+        if (i == 0 || std::get<0>(order[i - 1]) != k) ++identified_features;
+        const double error = std::get<1>(assigned[r][pos]);
+        const PrSM& p = std::get<2>(assigned[r][pos]);
+        is << k << "\t" << names[r];
+        for (const auto& f : p.fields) is << "\t" << f;
+        is << "\t" << std::to_string(error) << "\n";
+      }
+      OPENMS_LOG_INFO << "Identifications (-out_id): " << order.size() << " PrSMs assigned to " << identified_features << " of " << kept.size()
+                      << " consensus features" << endl;
     }
     for (const auto& n : names) os << "\tAbundance_" << n << "\tStatus_" << n << "\tMatchScore_" << n << "\tMatchQvalue_" << n;
     os << "\n";
@@ -830,23 +1161,23 @@ protected:
         const double v = value[k][r].first;
         if (kept[k].runs.count(r) > 0)
         {
-          os << "\t" << (v > 0 ? String(std::to_string(v)) : String("nan")) << "\tdetected\t\t";
+          os << "\t" << (v > 0 ? std::to_string(v) : std::string("nan")) << "\tdetected\t\t";
           continue;
         }
         mbr_total++;
-        const bool id = id_class && is_identified(k, r);
-        const double q = (mbr_fdr >= 0 && v > 0) ? (id ? id_q : q_of(score[k][r])) : 1.0;
+        const bool id = kept_id(k, r);
+        const double q = (mbr_fdr >= 0 && v > 0) ? (id ? id_cut_q : q_of(score[k][r])) : 1.0;
         const bool ok = mbr_fdr >= 0 && v > 0 && q <= mbr_fdr && (id || score[k][r] >= mbr_min_score);
         mbr_kept += ok;
         mbr_id_kept += ok && id;
-        os << "\t" << (ok ? std::to_string(v) : String("nan")) << "\t" << (ok ? (id ? "mbr_id" : "mbr") : "nan") << "\t" << (mbr_fdr >= 0 ? std::to_string(score[k][r]) : String(""))
-           << "\t" << (mbr_fdr >= 0 ? std::to_string(q) : String(""));
+        os << "\t" << (ok ? std::to_string(v) : std::string("nan")) << "\t" << (ok ? (id ? "mbr_id" : "mbr") : "nan") << "\t" << (mbr_fdr >= 0 ? std::to_string(score[k][r]) : std::string(""))
+           << "\t" << (mbr_fdr >= 0 ? std::to_string(q) : std::string(""));
       }
       os << "\n";
     }
     OPENMS_LOG_INFO << "Match between runs: " << mbr_kept << " of " << mbr_total << " values kept (q-value <= " << mbr_fdr
-                    << (mbr_min_score > 0 ? String(", score >= ") + String(mbr_min_score) + " unless mbr_id" : String("")) << ")"
-                    << (in_id.empty() ? String("") : String(", identified in their run (mbr_id) ") + String(mbr_id_kept)) << endl;
+                    << (mbr_min_score > 0 ? std::string(", score >= ") + StringUtils::toStr(mbr_min_score) + " unless mbr_id" : std::string("")) << ")"
+                    << (in_id.empty() ? std::string("") : std::string(", identified in their run (mbr_id) ") + StringUtils::toStr(mbr_id_kept)) << endl;
     return EXECUTION_OK;
   }
 };

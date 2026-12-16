@@ -13,7 +13,7 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/PeakGroup.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/Qvalue.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/TopDownIsobaricQuantification.h>
-#include <OpenMS/PROCESSING/SPECTRAMERGING/SpectraMerger.h>
+#include <OpenMS/PROCESSING/CENTROIDING/PeakPickerHiRes.h>
 #include <OpenMS/PROCESSING/FILTERING/ThresholdMower.h>
 #include <OpenMS/METADATA/SpectrumLookup.h>
 #include <algorithm>
@@ -75,30 +75,19 @@ FLASHDeconvAlgorithm::FLASHDeconvAlgorithm(): DefaultParamHandler("FLASHDeconvAl
                      "window wins). 0 turns the rescue off, e.g. for native or targeted data.");
   defaults_.setMinInt("precursor_rescue_window", 0);
   defaults_.addTag("precursor_rescue_window", "advanced");
-  defaults_.setValue("precursor_by_fragments", "true",
-                     "The precursor of an MSn spectrum is chosen among the deconvolved target masses in its isolation window by the complementary "
-                     "fragment pairs (b + y, c + z) of each mass beyond chance (the mean count at shifted masses): the spectrum is deconvolved once "
-                     "with the bounds of all of them (the heaviest mass and the highest charge), and the mass of the highest charge SNR stays the "
-                     "precursor unless another mass has at least two pairs beyond chance and two more than it; the spectrum is then deconvolved "
-                     "with the chosen precursor's own bounds. With report_FDR, the decoy masses of the window then compete in the same way against "
-                     "the chosen precursor, on the same fragment masses (with a single target mass in the window, those of its own deconvolution), "
-                     "i.e., within the bounds of the target masses: a decoy mass heavier than all of them pairs only fragments up to the heaviest "
-                     "one and can hardly win. A decoy mass that beats the precursor becomes the decoy precursor of the spectrum (FLASHTnT "
-                     "-decoy_precursor); otherwise the decoy precursor is chosen among the window's decoy masses by the same rule (the one of the highest charge SNR unless the fragments single out another), so every MSn spectrum with a decoy mass in its window has one. With false, the precursor is the target mass and the decoy precursor the "
-                     "decoy mass of the window of the highest charge SNR (unchecked: every MSn spectrum with a decoy mass in its window has one).");
-  defaults_.setValidStrings("precursor_by_fragments", {"true", "false"});
-  defaults_.addTag("precursor_by_fragments", "advanced");
-
-  defaults_.setValue("merging_method", 0,
-                     "Method for merging spectra before deconvolution. 0: No merging  1: Gaussian averaging per MS level, effective for Q-TOF datasets. For MSn (n > 1), only the spectra from the same precursor mass "
-                     "(within 0.2 m/z of precursor m/z and 30 s) are averaged. 2: Block merging, combining all spectra into one per MS level (e.g., for NativeMS datasets).");
-  defaults_.setMinInt("merging_method", 0);
-  defaults_.setMaxInt("merging_method", 2);
-
-  defaults_.setValue("merging_min_ms_level", 1, "Min MS level for merging");
-  defaults_.setValue("merging_max_ms_level", 2, "Max MS level for merging");
-  defaults_.setMinInt("merging_min_ms_level", 1);
-  defaults_.setMinInt("merging_max_ms_level", 1);
+  defaults_.setValue("precursor_FDR", "false",
+                     "Decoy precursors for the error control of MS1 precursor masses (FLASHTnT -precursor_FDR). The precursor of an MSn spectrum "
+                     "is always chosen among the deconvolved target masses of its isolation window by the complementary fragment pairs (b + y, "
+                     "c + z) of each mass beyond chance (the mean count at shifted masses): the spectrum is deconvolved once within the bounds of "
+                     "all of them (the heaviest mass and the highest charge), the mass of the highest charge SNR stays the precursor unless "
+                     "another mass has at least two pairs beyond chance and two more than it, and the spectrum is then deconvolved with the "
+                     "chosen precursor's own bounds. With true, decoy masses are made as with report_FDR (which this turns on, so the mass "
+                     "q-values are reported too), and every MSn spectrum with a decoy mass in its window (not within three isotopes of a "
+                     "target mass of the window) gets a decoy precursor, chosen among them by the same rule on the same fragment masses (a "
+                     "decoy mass that beats the precursor by the fragment pairs, else the decoy of the highest charge SNR unless the "
+                     "fragments single out another). FLASHTnT -precursor_FDR searches the spectrum again with it and counts a winning decoy "
+                     "precursor in the FDR of the proteoforms whose mass came from MS1.");
+  defaults_.setValidStrings("precursor_FDR", {"true", "false"});
 
   auto sd_defaults = SpectralDeconvolution().getDefaults();
   sd_defaults.remove("allowed_isotope_error");
@@ -132,13 +121,13 @@ void FLASHDeconvAlgorithm::updateMembers_()
   min_cos_ = param_.getValue("SD:min_cos");
   //precursor_MS1_window_ = param_.getValue("precursor_MS1_window");
   use_RNA_averagine_ = param_.getValue("use_RNA_averagine") != "false";
-  report_decoy_ = param_.getValue("report_FDR") != "false";
+  // the precursor by the fragments always; precursor_FDR needs the decoy masses (its decoy precursors), so it turns report_FDR on
+  precursor_by_fragments_ = true;
+  report_decoy_ = param_.getValue("report_FDR") != "false" || param_.getValue("precursor_FDR").toString() == "true";
 
-  merge_spec_ = param_.getValue("merging_method");
   isolation_window_size_ = param_.getValue("isolation_window");
   scan_commands_file_ = param_.getValue("scan_commands").toString();
   precursor_rescue_window_ = param_.getValue("precursor_rescue_window");
-  precursor_by_fragments_ = param_.getValue("precursor_by_fragments").toString() == "true";
   current_min_ms_level_ = max_ms_level_;
   current_max_ms_level_ = 0;
 }
@@ -176,13 +165,25 @@ void FLASHDeconvAlgorithm::filterLowPeaks_(MSExperiment& map)
   {
     ThresholdMower mower(threshold_mower_filter);
     std::vector<float> intensities; // scratch of the fast path
+    PeakPickerHiRes picker;          // default parameters (no SNR filter)
 #pragma omp for schedule(dynamic, 4)
     for (int i = 0; i < (int) map.size(); i++)
     {
       auto& it = map[i];
+      // MSn profile spectra are centroided first (OpenMS PeakPickerHiRes, defaults). Deconvolved as profile, every profile point was a
+      // peak: on 25 native top-down MS2 spectra (22,000-3,900,000 profile points) FLASHDeconv explained 605 fragments of the known
+      // proteins (81 decoy-sequence matches) against 718 (78) after centroiding, as many as IsoDec, which centroids first, at the same
+      // depth. MS1 profile spectra stay as they are (tolerance estimation, feature tracing and -quant use their profile points); the
+      // raw MSn spectra of FLASHTnT's raw-spectrum scoring are copied before this step.
+      if (it.getMSLevel() > 1 && it.getType(true) == SpectrumSettings::SpectrumType::PROFILE)
+      {
+        MSSpectrum picked;
+        picker.pick(it, picked);
+        it = std::move(picked);
+      }
       mower.filterSpectrum(it);
       if (it.empty()) continue;
-      Size count = it.getType(false) == SpectrumSettings::CENTROID ? max_peak_count_for_centroid_ : max_peak_count_for_profile_;
+      Size count = it.getType(false) == SpectrumSettings::SpectrumType::CENTROID ? max_peak_count_for_centroid_ : max_peak_count_for_profile_;
       // The same result without the two sorts below: with strictly increasing m/z and no data arrays, the sort by position restores
       // the m/z order of the peaks the sort by intensity left, so the result is the peaks above the threshold in their order. The
       // threshold is the intensity of rank count (0-based) in descending order (none with at most count peaks) and the highest
@@ -231,87 +232,12 @@ void FLASHDeconvAlgorithm::filterLowPeaks_(MSExperiment& map)
   OPENMS_LOG_INFO << "Done" << std::endl;
 }
 
-void FLASHDeconvAlgorithm::mergeSpectra_(MSExperiment& map, uint ms_level)
-{
-  SpectraMerger merger;
-  merger.setLogType(CMD);
-  Param sm_param = merger.getDefaults();
-  sm_param.setValue("mz_binning_width", tols_[ms_level - 1] / 2.5);
-  sm_param.setValue("mz_binning_width_unit", "ppm");
-  uint min_ms_level = param_.getValue("merging_min_ms_level");
-  uint max_ms_level = param_.getValue("merging_max_ms_level");
-  if (merge_spec_ == 1 && ms_level >= min_ms_level && ms_level <= max_ms_level)
-  {
-    if (ms_level == 1)
-    {
-      OPENMS_LOG_INFO << "Gaussian averaging MS1 spectra ... " << std::endl;
-      merger.setParameters(sm_param);
-      map.sortSpectra();
-      merger.average(map, "gaussian", (int)ms_level);
-    }
-    else
-    {
-      // For ms n, first find precursors for all ms n. then make a tmp map having the precursor masses as precursor
-      std::map<String, std::vector<Precursor>> original_precursor_map;
-//#pragma omp parallel for default(none), shared(map, ms_level, original_precursor_map)
-      for (int i = 0; i < (int) map.size(); i++)
-      {
-        const auto& spec = map[i];
-        if (spec.getMSLevel() != ms_level) continue;
-
-        const auto& native_id = spec.getNativeID();
-        original_precursor_map[native_id] = spec.getPrecursors();
-
-        if (! spec.getPrecursors().empty() && native_id_precursor_peak_group_map_.find(native_id) != native_id_precursor_peak_group_map_.end())
-        {
-          auto precursor_pg = native_id_precursor_peak_group_map_[native_id];
-          auto precursor = spec.getPrecursors()[0];
-          precursor.setCharge(1);
-          precursor.setMZ(precursor_pg.getMonoMass());
-          precursor.setIntensity(precursor_pg.getIntensity());
-          map[i].setPrecursors(std::vector<Precursor> {precursor});
-        }
-      }
-      // merge MS n using precursor method
-      OPENMS_LOG_INFO << "Merging MS" << ms_level << " spectra from the same deconvolved precursor masses... " << std::endl;
-      sm_param.setValue("precursor_method:mz_tolerance", 0.2);
-      sm_param.setValue("precursor_method:rt_tolerance", 30.0); // TODO make this as a user input?
-      merger.setParameters(sm_param);
-      map.sortSpectra();
-      merger.mergeSpectraPrecursors(map);
-
-      for (auto& mspec : map)
-      {
-        auto native_id_str = mspec.getNativeID();
-        std::vector<String> native_ids;
-        native_id_str.split(",", native_ids);
-
-        for (auto& native_id : native_ids)
-        {
-          if (original_precursor_map.find(native_id) == original_precursor_map.end()) continue;
-          mspec.setPrecursors(original_precursor_map[native_id]);
-        }
-      }
-    }
-  }
-  else if (merge_spec_ == 2)
-  {
-    OPENMS_LOG_INFO << "Merging spectra into a single spectrum for MS" << ms_level << std::endl;
-    sm_param.setValue("block_method:rt_block_size", map.size() + 1);
-    map.sortSpectra();
-    sm_param.setValue("block_method:ms_levels", IntList {(int)ms_level});
-    merger.setParameters(sm_param);
-    merger.mergeSpectraBlockWise(map);
-  }
-  filterLowPeaks_(map);
-}
-
 int FLASHDeconvAlgorithm::getScanNumber(const MSExperiment& map, Size index)
 {
   auto native_id_str = map[index].getNativeID();
-  std::vector<String> native_ids;
-  native_id_str.split(",", native_ids);
-  String type_accession = "MS:1000768";
+  std::vector<std::string> native_ids;
+  StringUtils::split(native_id_str, ",", native_ids);
+  std::string type_accession = "MS:1000768";
 
   if (!map.getSourceFiles().empty())
   {
@@ -359,7 +285,7 @@ void FLASHDeconvAlgorithm::deconvolveSpectrum_(const MSExperiment& map, Spectrum
   const auto& spec = map[job.index];
   const uint ms_level = spec.getMSLevel();
   const int scan_number = job.scan_number;
-  const String& native_id = spec.getNativeID();
+  const std::string& native_id = spec.getNativeID();
 
   PeakGroup precursor_pg;
   const auto precursor_pg_it = native_id_precursor_peak_group_map_.find(native_id);
@@ -412,7 +338,8 @@ void FLASHDeconvAlgorithm::deconvolveSpectrum_(const MSExperiment& map, Spectrum
         job.new_precursor_pg = precursor_pg;
         job.new_precursor = cit->second[best].second;
       }
-      else if ((int)sd.getParameters().getValue("precursor_charge") == 0 && (double)sd.getParameters().getValue("precursor_mz") == 0)
+      else if ((int)sd.getParameters().getValue("precursor_charge") == 0 && (double)sd.getParameters().getValue("precursor_mz") == 0
+               && (double)sd.getParameters().getValue("precursor_mass") == 0)
       {
         // The precursor stays. The deconvolution below differs from round 1 only by the window bounds; when they widen neither the mass
         // nor the charge bound (the heaviest and the most charged mass of the window are the precursor's), both are the same function of
@@ -447,7 +374,7 @@ void FLASHDeconvAlgorithm::deconvolveSpectrum_(const MSExperiment& map, Spectrum
     {
       // No decoy beats the precursor. The spectrum still gets a decoy precursor, chosen among the window's decoy masses by the rule
       // that chose the precursor among its target masses (the decoy of the highest charge SNR unless the fragments single out
-      // another), so that every spectrum with a precursor from MS1 also has a decoy spectrum downstream (FLASHTnT -decoy_precursor):
+      // another), so that every spectrum with a precursor from MS1 also has a decoy spectrum downstream (FLASHTnT -precursor_FDR):
       // with only the decoys that win here (1-3 of ~4100 spectra per E. coli lysate run), FLASHTnT saw almost no wrong precursor.
       std::vector<double> decoy_masses(cand_masses.begin() + 1, cand_masses.end());
       // (choosePrecursorByFragments_ returns -1 when the default, the first decoy, stays)
@@ -480,7 +407,7 @@ void FLASHDeconvAlgorithm::deconvolveSpectrum_(const MSExperiment& map, Spectrum
       const auto pit = native_id_precursor_peak_map_.find(native_id);
       deconvolved_spectrum.setDeconvolvedPrecursor(pit != native_id_precursor_peak_map_.end() ? pit->second : Precursor());
     }
-    // the decoy precursor: of round 2, else as registered with the precursor (without precursor_by_fragments)
+    // the decoy precursor: of round 2, else as registered with the precursor (without precursor_FDR)
     bool has_decoy = job.window_decoys;
     double decoy_mass = job.decoy_mass, decoy_qscore = job.decoy_qscore, decoy_qscore1d = job.decoy_qscore1d;
     bool decoy_noise = job.decoy_noise;
@@ -556,7 +483,7 @@ void FLASHDeconvAlgorithm::deconvolveSpectrum_(const MSExperiment& map, Spectrum
 
 void FLASHDeconvAlgorithm::commitSpectrum_(const MSExperiment& map, const SpectrumJob_& job)
 {
-  const String& native_id = map[job.index].getNativeID();
+  const std::string& native_id = map[job.index].getNativeID();
   if (job.several_window_masses) spectra_with_several_window_masses_++;
   if (job.precursor_by_fragments)
   {
@@ -583,13 +510,11 @@ void FLASHDeconvAlgorithm::commitSpectrum_(const MSExperiment& map, const Spectr
 void FLASHDeconvAlgorithm::runSpectralDeconvolution_(MSExperiment& map, std::vector<DeconvolvedSpectrum>& deconvolved_spectra)
 {
   startProgress(0, (SignedSize)map.size(), "running FLASHDeconv");
-  std::map<double, int> rt_scan_map;
   std::vector<int> scan_numbers(map.size());
   for (Size index = 0; index < map.size(); index++)
   {
     int scan_number = getScanNumber(map, index);
     scan_numbers[index] = scan_number;
-    rt_scan_map[map[index].getRT()] = scan_number;
   }
 
   // Spectrum workers: the spectra of an MS level are deconvolved in parallel, whole spectra per thread, each thread with its own
@@ -597,7 +522,7 @@ void FLASHDeconvAlgorithm::runSpectralDeconvolution_(MSExperiment& map, std::vec
   // per-peak-group loops of SpectralDeconvolution then run serially inside a worker. The spectra only read the precursor maps (filled
   // per MS level before, by findPrecursorPeakGroupsForMSnSpectra_), and what they change (the precursor chosen by the fragments, the decoy
   // precursor, the counters) is committed after the join in the input order, as are the deconvolved spectra: the output is that of the
-  // serial run. Not with merging (the map changes per MS level), a FLASHIda log, a given precursor charge or m/z, inside a parallel
+  // serial run. Not with a FLASHIda log, a given precursor charge or m/z, inside a parallel
   // region, with a single thread, or for an MS level with repeated native IDs (a spectrum would read what another one changes): there the
   // spectra are deconvolved one after the other.
   struct SpectrumWorker
@@ -607,8 +532,8 @@ void FLASHDeconvAlgorithm::runSpectralDeconvolution_(MSExperiment& map, std::vec
   std::vector<SpectrumWorker> workers;
 #ifdef _OPENMP
   const Param sd_param = sd_.getParameters();
-  if (merge_spec_ == 0 && scan_commands_file_.empty() && ! omp_in_parallel() && (int)sd_param.getValue("precursor_charge") == 0
-      && (double)sd_param.getValue("precursor_mz") == 0)
+  if (scan_commands_file_.empty() && ! omp_in_parallel() && (int)sd_param.getValue("precursor_charge") == 0
+      && (double)sd_param.getValue("precursor_mz") == 0 && (double)sd_param.getValue("precursor_mass") == 0)
   {
     std::vector<Size> level_counts(current_max_ms_level_ + 1, 0);
     for (const auto& spec : map)
@@ -646,16 +571,6 @@ void FLASHDeconvAlgorithm::runSpectralDeconvolution_(MSExperiment& map, std::vec
       // here, register precursor peak groups to the ms2 spectra.
       findPrecursorPeakGroupsForMSnSpectra_(map, deconvolved_spectra, ms_level);
     }
-    if (merge_spec_ > 0)
-    {
-      mergeSpectra_(map, ms_level);
-      // repeat precursor peak group registration for merged/averaged spectra
-      if (ms_level > 1 && merge_spec_ > 0)
-      {
-        // here, register precursor peak groups to the ms2 spectra.
-        findPrecursorPeakGroupsForMSnSpectra_(map, deconvolved_spectra, ms_level);
-      }
-    }
 
     // the precursor scan of an MSn spectrum without a precursor peak group: the preceding spectrum of the lower MS level
     auto needs_fallback_scan = [&](const MSSpectrum& spec) {
@@ -667,7 +582,7 @@ void FLASHDeconvAlgorithm::runSpectralDeconvolution_(MSExperiment& map, std::vec
     if (! workers.empty())
     {
       std::vector<SpectrumJob_> jobs;
-      std::set<String> native_ids;
+      std::set<std::string> native_ids;
       bool unique_native_ids = true;
       Size progress_count = 0;
       Size lower_index = map.size(); // the last spectrum of the lower MS level so far
@@ -707,7 +622,7 @@ void FLASHDeconvAlgorithm::runSpectralDeconvolution_(MSExperiment& map, std::vec
         // of this level neither read nor change: when this is the last level, one thread traces them (runFeatureFinding_ takes them) while
         // the others deconvolve. The tracing visits the spectra in the order the serial path does (in the scan order of all spectra) only
         // when their scan numbers are unique, so only then.
-        bool trace_in_wave = merge_spec_ != 2 && ms_level == current_min_ms_level_ + 1 && ms_level == current_max_ms_level_;
+        bool trace_in_wave = ms_level == current_min_ms_level_ + 1 && ms_level == current_max_ms_level_;
         for (Size i = 1; trace_in_wave && i < deconvolved_spectra.size(); i++)
         {
           if (deconvolved_spectra[i].getScanNumber() == deconvolved_spectra[i - 1].getScanNumber()) trace_in_wave = false;
@@ -786,8 +701,7 @@ void FLASHDeconvAlgorithm::runSpectralDeconvolution_(MSExperiment& map, std::vec
 
       SpectrumJob_ job;
       job.index = index;
-      job.scan_number = merge_spec_ == 0 ? getScanNumber(map, index)
-                                         : (rt_scan_map.find(spec.getRT()) == rt_scan_map.end() ? getScanNumber(map, index) : rt_scan_map[spec.getRT()]);
+      job.scan_number = getScanNumber(map, index);
       if (lower_index < map.size() && needs_fallback_scan(spec))
       {
         job.has_fallback_scan = true;
@@ -803,17 +717,17 @@ void FLASHDeconvAlgorithm::runSpectralDeconvolution_(MSExperiment& map, std::vec
   // each part only if its case occurred in this run (decoy masses in a window only with report_FDR)
   if (spectra_with_several_window_masses_ > 0 || spectra_with_window_decoys_ > 0)
   {
-    String by_fragments = "Precursors by the fragments", sep = ": ";
+    std::string by_fragments = "Precursors by the fragments", sep = ": ";
     if (spectra_with_several_window_masses_ > 0)
     {
-      by_fragments += sep + "masses chosen among the target masses of the isolation window in " + String(precursors_by_fragments_) + " of "
-                      + String(spectra_with_several_window_masses_) + " MSn spectra with several";
+      by_fragments += sep + "masses chosen among the target masses of the isolation window in " + StringUtils::toStr(precursors_by_fragments_) + " of "
+                      + StringUtils::toStr(spectra_with_several_window_masses_) + " MSn spectra with several";
       sep = "; ";
     }
     if (spectra_with_window_decoys_ > 0)
     {
-      by_fragments += sep + "decoy precursors in " + String(decoy_precursors_) + " (a decoy mass of the window beat the chosen precursor in " + String(decoy_precursors_by_fragments_) + ")"
-                      + " of " + String(spectra_with_window_decoys_) + " MSn spectra with a precursor and decoy masses in the window";
+      by_fragments += sep + "decoy precursors in " + StringUtils::toStr(decoy_precursors_) + " (a decoy mass of the window beat the chosen precursor in " + StringUtils::toStr(decoy_precursors_by_fragments_) + ")"
+                      + " of " + StringUtils::toStr(spectra_with_window_decoys_) + " MSn spectra with a precursor and decoy masses in the window";
     }
     OPENMS_LOG_INFO << by_fragments << std::endl;
   }
@@ -965,9 +879,9 @@ void FLASHDeconvAlgorithm::determineTolerance_(const MSExperiment& map, const Pa
   // Per window, spectra are sampled in rounds, each doubling the sample, until 20,000 errors or every 4th spectrum.
   const std::vector<std::pair<Size, Size>> rounds {{64, 0}, {64, 32}, {32, 16}, {16, 8}, {8, 4}};
   const std::vector<double> sample_tols {30.0, 100.0, 300.0};
-  const String unit = centroid ? "peak errors" : "slot errors (profile)";
+  const std::string unit = centroid ? "peak errors" : "slot errors (profile)";
   std::vector<double> sampled;   // the errors of the window taken
-  String trace;                  // the windows tried, for the log
+  std::string trace;                  // the windows tried, for the log
   Size sampled_spectra = 0, max_error_count = 0;
   double half_width = -1, sample_tol = 0, centre_excess = 0;
   bool within_window = false; // the window taken holds the true errors well inside (not only the widest with a half-width)
@@ -984,13 +898,13 @@ void FLASHDeconvAlgorithm::determineTolerance_(const MSExperiment& map, const Pa
       if (errors.size() >= 20000) break;
     }
     max_error_count = std::max(max_error_count, errors.size());
-    trace += String(trace.empty() ? "" : ", ") + String((int)tol) + " ppm: " + String(errors.size()) + " errors";
+    trace += std::string(trace.empty() ? "" : ", ") + StringUtils::toStr((int)tol) + " ppm: " + StringUtils::toStr(errors.size()) + " errors";
     if (errors.size() < 1000) continue;
     std::vector<double> abs_errors(errors.size());
     std::transform(errors.begin(), errors.end(), abs_errors.begin(), [](double e) { return std::abs(e); });
     double excess = 0;
     const double hw = trueErrorHalfWidth(abs_errors, recruit * tol, coverage, excess);
-    trace += ", half-width " + (hw > 0 ? String::number(hw, 1) : String("none")) + ", centre " + String::number(excess, 1) + " x background";
+    trace += ", half-width " + (hw > 0 ? StringUtils::number(hw, 1) : std::string("none")) + ", centre " + StringUtils::number(excess, 1) + " x background";
     // no random peak in the band (an infinite centre excess) means the window is not measured beyond the true peaks: not taken
     if (hw <= 0 || excess < min_centre_excess || std::isinf(excess)) continue;
     half_width = hw;
@@ -1026,10 +940,10 @@ void FLASHDeconvAlgorithm::determineTolerance_(const MSExperiment& map, const Pa
   const double sigma = 1.4826 * sorted[sorted.size() / 2];
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
   OPENMS_LOG_INFO << "done. Determined tolerance: " << tols_[ms_level - 1] << " ppm (" << (int)std::round(100 * coverage) << "% of " << sampled.size() << " " << unit
-                  << " within +-" << String::number(half_width, 1) << " ppm = " << recruit << " x tol; " << sampled_spectra << " of " << spectra.size()
+                  << " within +-" << StringUtils::number(half_width, 1) << " ppm = " << recruit << " x tol; " << sampled_spectra << " of " << spectra.size()
                   << " spectra deconvolved at " << sample_tol << " ppm" << (within_window ? "" : ", the widest window: may be underestimated")
-                  << "; true peaks " << String::number(centre_excess, 1) << " x background at the centre; centre " << String::number(median, 2)
-                  << " ppm, robust sigma " << String::number(sigma, 2) << " ppm; " << String::number(seconds, 1) << " s; windows " << trace << ")." << std::endl;
+                  << "; true peaks " << StringUtils::number(centre_excess, 1) << " x background at the centre; centre " << StringUtils::number(median, 2)
+                  << " ppm, robust sigma " << StringUtils::number(sigma, 2) << " ppm; " << StringUtils::number(seconds, 1) << " s; windows " << trace << ")." << std::endl;
 }
 
 void FLASHDeconvAlgorithm::run(MSExperiment& map,
@@ -1110,8 +1024,8 @@ void FLASHDeconvAlgorithm::run(MSExperiment& map,
   noise_decoy_weights_ = Qvalue::updatePeakGroupQvalues(deconvolved_spectra);
   if (report_decoy_)
   {
-    String weights;
-    for (const auto& [level, weight] : noise_decoy_weights_) weights += " MS" + String(level) + " " + String::number(weight, 3);
+    std::string weights;
+    for (const auto& [level, weight] : noise_decoy_weights_) weights += " MS" + StringUtils::toStr(level) + " " + StringUtils::number(weight, 3);
     OPENMS_LOG_INFO << "Noise decoy weights:" << weights << std::endl;
   }
   for (auto& dspec : deconvolved_spectra)
@@ -1220,9 +1134,9 @@ void FLASHDeconvAlgorithm::findPrecursorPeakGroupsForMSnSpectra_(const MSExperim
   auto cv_of = [](const MSSpectrum& sp) {
     auto fs = sp.getMetaValue("filter string").toString();
     Size p = fs.find("cv=");
-    if (p == String::npos) return 1e5;
+    if (p == std::string::npos) return 1e5;
     Size e = fs.find(" ", p);
-    if (e == String::npos) e = fs.length() - 1;
+    if (e == std::string::npos) e = fs.length() - 1;
     return std::stod(fs.substr(p + 3, e - p));
   };
   // the CV of every spectrum of this level and the one below, parsed once (the search below reads them for many neighbours of each scan)
@@ -1241,7 +1155,7 @@ void FLASHDeconvAlgorithm::findPrecursorPeakGroupsForMSnSpectra_(const MSExperim
     if (spec.getMSLevel() != ms_level) { continue; }
 
     int scan_number = getScanNumber(map, index);
-    String native_id = spec.getNativeID();
+    std::string native_id = spec.getNativeID();
 
     // ADR-0046: a commanded MS2 is located by its command. Null for an uncommanded scan, for MSn > 2, and when
     // the survey the command names is not in this data file (an RT crop) -- those keep the search below unchanged.
@@ -1336,8 +1250,8 @@ void FLASHDeconvAlgorithm::findPrecursorPeakGroupsForMSnSpectra_(const MSExperim
     // SNR (at the charge the window implies); for a located scan the COMMANDED mass wins when the survey holds it (ADR-0046: same
     // isotope only, so an isotope-off call competes as an ordinary candidate). With commit, it is registered for this MSn spectrum
     // together with the masses in the window and their intensities, the window bounds, and the target masses of the window as the
-    // candidates for the choice by the fragments (with precursor_by_fragments). With decoy reporting, the decoy masses of the window are
-    // registered as the challengers of the chosen precursor for the decoy precursor (with precursor_by_fragments, see
+    // candidates for the choice by the fragments (with precursor_FDR). With decoy reporting, the decoy masses of the window are
+    // registered as the challengers of the chosen precursor for the decoy precursor (with precursor_FDR, see
     // runSpectralDeconvolution_), or else the one of the highest charge SNR as the decoy precursor. Returns the SNR of the best target
     // (0 or more), or -1 if the window holds none.
     // The raw intensity of a mass's isotope comb at charge c in the isolation window of a survey spectrum (the nearest raw peak within
@@ -1399,7 +1313,7 @@ void FLASHDeconvAlgorithm::findPrecursorPeakGroupsForMSnSpectra_(const MSExperim
       double decoy_mass = 0, decoy_qscore = 0, decoy_qscore1d = 0;
       bool decoy_noise = false;
       // the window bounds (the heaviest target mass and the highest charge at which a target mass has a peak in the window), and, only
-      // with commit and precursor_by_fragments, the precursor candidates (the target masses in the window) and their challengers for
+      // with commit and precursor_FDR, the precursor candidates (the target masses in the window) and their challengers for
       // the decoy precursor (the decoy masses in the window with their noise flags; they do not widen the window bounds)
       double window_max_mass = 0;
       int window_max_charge = 0;
@@ -1414,9 +1328,9 @@ void FLASHDeconvAlgorithm::findPrecursorPeakGroupsForMSnSpectra_(const MSExperim
       {
         if (pg[0].mz > end_mz || pg[pg.size() - 1].mz < start_mz) { continue; }
         // With decoy reporting the survey spectrum also holds decoy masses (noise and signal decoys), each in the window if it has a
-        // peak there at the charge the window implies. With precursor_by_fragments, all of them challenge the precursor the fragments
+        // peak there at the charge the window implies. With precursor_FDR, all of them challenge the precursor the fragments
         // chose, and one that beats it becomes the decoy precursor of the MSn spectrum (a decoy spectrum with that mass instead of the
-        // precursor mass, e.g. for FLASHTnT -decoy_precursor); without, the one of the highest charge SNR becomes it unchecked. Only
+        // precursor mass, e.g. for FLASHTnT -precursor_FDR); without, the one of the highest charge SNR becomes it unchecked. Only
         // target masses are precursors.
         if (pg.getTargetDecoyType() != PeakGroup::target)
         {
@@ -1547,8 +1461,9 @@ void FLASHDeconvAlgorithm::findPrecursorPeakGroupsForMSnSpectra_(const MSExperim
         // the decoy precursor is decided by the fragments (runSpectralDeconvolution_). A decoy mass within three isotopes of a target mass
         // of the window is that mass with another monoisotopic peak, not a wrong mass: as a decoy precursor it took the fragments of the
         // right proteoform (FLASHExtender corrects isotope errors back), so most decoys that won were such siblings. It is no decoy here.
-        // Nor is a charge harmonic of a target mass (1/2, 1/3, 2 or 3 times it, up to three isotopes of the decoy): FLASHExtender fits the
-        // right protein to it as a truncated stretch (Eclip_1480 scan 3012: RS14 31-44 at 1590.69, half the precursor 3181.39).
+        // A charge harmonic of a target mass (1/2, 1/3, 2 or 3 times it) stays a decoy: a harmonic precursor is a wrong mass that gives the
+        // right protein as a truncated stretch (Eclip_1480 scan 3012: RS14 31-44 at 1590.69, half the precursor 3181.39), an error the
+        // target precursors make too.
         std::vector<Size> order;
         for (Size k = 0; k < window_decoys.size(); k++)
         {
@@ -1562,10 +1477,6 @@ void FLASHDeconvAlgorithm::findPrecursorPeakGroupsForMSnSpectra_(const MSExperim
             {
               const double shift = iso * Constants::ISOTOPE_MASSDIFF_55K_U;
               sibling = std::abs(d - m - shift) <= max_diff;
-              for (int h = 2; h <= 3 && ! sibling; h++)
-              {
-                sibling = std::abs(d - m / h - shift) <= max_diff || std::abs(d - m * h - shift) <= max_diff;
-              }
             }
             if (sibling) break;
           }
@@ -1748,8 +1659,6 @@ std::vector<FLASHHelperClasses::MassFeature> FLASHDeconvAlgorithm::traceMinLevel
 void FLASHDeconvAlgorithm::runFeatureFinding_(std::vector<DeconvolvedSpectrum>& deconvolved_spectra,
                                               std::vector<FLASHHelperClasses::MassFeature>& deconvolved_features)
 {
-  if (merge_spec_ == 2) return;
-
   // the features of the minimum MS level: traced during the wave of the last MS level if possible (runSpectralDeconvolution_)
   if (min_level_trace_error_)
   {
@@ -1772,6 +1681,32 @@ void FLASHDeconvAlgorithm::runFeatureFinding_(std::vector<DeconvolvedSpectrum>& 
   for (int ms_level = (int)current_min_ms_level_ + 1; ms_level <= (int)current_max_ms_level_; ms_level++)
   {
     updatePrecursorQScores_(deconvolved_spectra, ms_level);
+    // An MSn precursor that belongs to a feature of the lowest MS level gets the feature's mass, at the isotope label the precursor has
+    // (chosen with the fragments: precursor_FDR). The feature mass is the centroid of the masses of all its survey spectra, so it
+    // scatters less than the mass of the one survey spectrum the precursor was found in; TopFD likewise gives an MS2 spectrum its
+    // feature's mass. Three E. coli lysates, 1% PrSMs whose precursor mass equals the sequence mass: 2.5-97.5 % of the error -0.96..+2.23
+    // ppm with the survey mass, -0.48..+1.71 ppm with the feature mass (TopFD -0.41..+1.45); identifications unchanged (5106 -> 5108
+    // proteoforms, 1008 -> 1009 proteins). Taking the feature's isotope label as well put one third fewer precursors one isotope low, but
+    // left the reported proteoform masses as they were and lost 11 proteoforms.
+    if (ms_level == (int)current_min_ms_level_ + 1)
+    {
+      std::map<uint, double> feature_mass;
+      for (const auto& mf : deconvolved_features)
+      {
+        if (! mf.is_decoy) feature_mass[mf.index] = mf.mt.getCentroidMZ() + mf.iso_offset * Constants::ISOTOPE_MASSDIFF_55K_U;
+      }
+      for (auto& dspec : deconvolved_spectra)
+      {
+        if ((int)dspec.getOriginalSpectrum().getMSLevel() != ms_level || dspec.getPrecursorPeakGroup().empty()) continue;
+        auto pg = dspec.getPrecursorPeakGroup();
+        if (pg.getFeatureIndex() == 0) continue;
+        const auto it = feature_mass.find(pg.getFeatureIndex());
+        if (it == feature_mass.end()) continue;
+        const double d = pg.getIsotopeDaDistance();
+        pg.setMonoisotopicMass(it->second + std::round((pg.getMonoMass() - it->second) / d) * d);
+        dspec.setPrecursorPeakGroup(pg);
+      }
+    }
     std::map<uint, std::vector<Size>> feature_index_set;
     for (Size i = 0; i < deconvolved_spectra.size(); i++)
     {
