@@ -10,13 +10,16 @@
 // run (test-data-private/ecoli_parity/, in the PRIVATE parent repo) and OpenMS's public K-12 FASTA. Every MS2 goes
 // through the engine's MS2 deconvolution (FLASHIda/Deconvolution::deconvolveMSn) and is handed to FLASHTnT the
 // way its TOPP tool reads FLASHDeconv's output (DeconvolvedSpectrum::toSpectrum), with its raw peaks for the
-// annotation. FLASHTnT's parameters are ProteomeSearch::defaultParameters(): its defaults with exactly two diffs,
-// one_proteoform_per_feature false and ex:skip_precursor_inference true (d.13).
+// annotation. FLASHTnT's parameters are ProteomeSearch::defaultParameters(): its defaults with exactly three diffs,
+// one_proteoform_per_feature false and ex:skip_precursor_inference true (d.13), and ion_type b y (FLASHTnT's auto is
+// resolved from the spectra, which a prepared database cannot be built for).
 //
 // Three things are pinned to each other:
-//   - FLASHTnTAlgorithm::run on the whole slice, nothing prepared, to tnt_reference.tsv: the same run captured
-//     BEFORE the prepared-database edit (so the edit changed no PrSM of offline FLASHTnT), per scan as a multiset with
-//     the raw-evidence scores tolerant (sameCaptureRow: the whole run varies between builds);
+//   - FLASHTnTAlgorithm::run on the whole slice, nothing prepared, to tnt_reference.tsv, per scan as a multiset with
+//     the raw-evidence scores tolerant (sameCaptureRow: the whole run varies between builds). First captured before the
+//     prepared-database edit; recaptured after the OpenMS 3.6 FDmerge merge (run 49854665435, owner-approved 2026-12-16:
+//     one PrSM per spectrum since FDmerge), whose own TOPP references (TOPP_FLASHDeconv_9, TOPP_FLASHTnT_1/2, in the CI)
+//     show that our edits leave FLASHTnT's results as FDmerge has them. FLASHIDA_TNT_CAPTURE writes the whole run;
 //   - ProteomeSearch's per-MS2 search (a prepared database, run() on one spectrum) to that whole run;
 //   - the per-MS2 search on 4 threads, each with its own Worker, to the serial one.
 
