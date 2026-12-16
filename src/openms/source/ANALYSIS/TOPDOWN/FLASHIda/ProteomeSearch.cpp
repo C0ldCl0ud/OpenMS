@@ -24,6 +24,9 @@ namespace OpenMS
     Param p = FLASHTnTAlgorithm().getDefaults();
     p.setValue("one_proteoform_per_feature", "false");
     p.setValue("ex:skip_precursor_inference", "true");
+    // b y, FLASHTnT's default before OpenMS 3.6: its default is now auto (resolved from the spectra in run()), which a prepared
+    // database cannot be built for. FLASHIda sets ion_type per prepared search (FLASHIda.cpp, one per ion-type set).
+    p.setValue("ion_type", std::vector<std::string>{"b", "y"});
     return p;
   }
 
