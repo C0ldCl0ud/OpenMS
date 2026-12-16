@@ -369,6 +369,12 @@ FLASHIda::FLASHIda(char* arg) :
         ion_sets.insert(FragmentAnalysis::getIonTypesForFragmentationMethod(rescue_sc.activation));
       if (config_.quantification().screensAtMs2() && config_.quantification().has_identification_scan)
         ion_sets.insert(FragmentAnalysis::getIonTypesForFragmentationMethod(config_.quantification().identification_scan.activation));
+      // FLASHTnT prints INFO lines through OPENMS_LOG_INFO when it prepares and in run() per MS2; silenced before the first
+      // prepare. OpenMS 3.6 gives each thread its own log stream, which copies the global stream's targets when the thread
+      // first logs: the global stream is silenced once per process (before any search worker logs), and this thread's own
+      // stream every time, since it may have logged before (a test drives several engines on one thread).
+      std::call_once(g_info_silenced, [] { getGlobalLogInfo().remove(std::cout); });
+      getThreadLocalLogInfo().remove(std::cout);
       for (const std::vector<std::string>& ions : ion_sets)
       {
         const auto prepare_start = std::chrono::steady_clock::now();
@@ -386,10 +392,6 @@ FLASHIda::FLASHIda(char* arg) :
                                               + std::string(ListUtils::concatenate(ions, ",")) + " (prepared in " + std::to_string(prepare_ms) + " ms)");
         proteomes_.emplace(ions, std::move(proteome));
       }
-      // run() prints its INFO lines per MS2 through OPENMS_LOG_INFO; silenced once per process, before any worker runs
-      // (OpenMS 3.6: a thread's log stream copies the global stream's targets when it first logs)
-      std::call_once(g_info_silenced, [] { getGlobalLogInfo().remove(std::cout); });
-
       const int threads = ident.search_threads;
       search_pool_ = std::make_unique<SearchPool>(threads, static_cast<size_t>(kSearchBacklogPerThread * threads), [this]
       {
