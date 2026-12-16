@@ -76,7 +76,7 @@ namespace
       }
     }
     spec.sortByPosition();
-    spec.setType(SpectrumSettings::CENTROID);
+    spec.setType(SpectrumSettings::SpectrumType::CENTROID);
     return spec;
   }
 
