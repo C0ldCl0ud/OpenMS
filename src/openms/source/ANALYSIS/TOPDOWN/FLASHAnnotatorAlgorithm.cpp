@@ -2184,6 +2184,7 @@ Size FLASHAnnotatorAlgorithm::loadSpectra(const std::string& mzml_file, const st
     for (auto& spec : map) consumer.consumeSpectrum(spec);
     return consumer.readCount();
 #else
+    (void)thermo_profile; // read only by the Thermo branch; MSVC's /we4100 refuses an unused parameter
     throw Exception::InvalidParameter(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION,
                                       "'" + mzml_file + "' is a Thermo .raw file, which this build cannot read (OpenMS built without WITH_THERMO_RAW): "
                                       "convert it to mzML first, e.g. with ThermoRawFileParser.");
