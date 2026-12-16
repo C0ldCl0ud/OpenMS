@@ -34,7 +34,8 @@ using namespace std;
   and every matched feature measured the same way in every run from its raw signal, with match between runs.
 
   Input: the MS1 mzML files and the FLASHDeconv feature tsv files (-out) of the runs. The retention times of each run are aligned to the
-  first run by the features most runs share; features of the same mass (10 ppm, or one isotope apart) and aligned apex (1 min) form a
+  first run by an offset curve along the gradient (offsets up to 30 min; features paired by mass alone, the curve the path of the most
+  pairs, chance pairs spread over all offsets); features of the same mass (10 ppm, or one isotope apart) and aligned apex (1 min) form a
   consensus feature. A consensus feature detected in at least -min_run_fraction of the runs is measured in every run, in its window (the
   aligned apex mapped into the run, +- half its median width): it is there if a raw mass trace at one of its charges (the median range
   of its detections) and core isotopes lies within 10 ppm with its apex in the window, and its value is then the raw signal of all those
@@ -77,7 +78,8 @@ using namespace std;
   median |log2 error| 0.10 vs 0.18; off by more than 2-fold 0.1% vs 2.6%, detected values 1.3%); mbr_id is 5% of the kept transfers.
   It costs a FLASHTnT search of every run. -mbr_min_score keeps only the mbr transfers of at least that Qscore2D.
   -out_id (with -in_id) writes which PrSMs identify each consensus feature, in detected runs and transfers alike, so that the values
-  can be read per proteoform or protein; it changes no value.
+  can be read per proteoform or protein; a PrSM identifies a feature when its proteoform mass (not its precursor mass) is the feature's
+  mass, so PrSMs without a proteoform mass identify none; it changes no value.
 */
 
 // We do not want this class to show up in the docu:
@@ -160,8 +162,8 @@ protected:
     setValidFormats_("in_id", ListUtils::create<std::string>("tsv"));
     registerOutputFile_("out_id", "<file>", "", "With -in_id: the identifications of the consensus features. One row per PrSM of -in_id "
                         "(target protein, not a decoy precursor, proteoform q-value <= -id_fdr) assigned to a consensus feature: the PrSM lies "
-                        "in the feature's window in its run and its precursor mass is the feature's mass, or one isotope off, within "
-                        "FLASHDeconv's tolerance (the nearest feature if several qualify). Columns: ConsensusIndex, Run (as in -out), the "
+                        "in the feature's window in its run and its proteoform mass is the feature's mass, or one isotope off, within "
+                        "FLASHDeconv's tolerance (a PrSM without a proteoform mass is not assigned) (the nearest feature if several qualify). Columns: ConsensusIndex, Run (as in -out), the "
                         "PrSM's PrSMIndex, Scan, RetentionTime, ProteinAccession, ProteinDescription, ProteoformIndex, Proforma, "
                         "ProteoformMass, PrecursorMass, ProteoformLevelQvalue, and the MassErrorPPM of the match (nearest isotope). "
                         "Detected runs and transfers alike; a feature without a row is not identified. Without it, nothing changes.", false);
@@ -218,12 +220,12 @@ protected:
   /// a PrSM of a FLASHTnT PrSM tsv, as -out_id reports it
   struct PrSM
   {
-    double rt, mass; // seconds; the precursor mass FLASHDeconv measured (the proteoform mass when there is none)
+    double rt, mass; // seconds; the proteoform mass
     std::vector<std::string> fields; // PrSMIndex, Scan, RetentionTime, ProteinAccession, ProteinDescription, ProteoformIndex, Proforma, ProteoformMass, PrecursorMass, ProteoformLevelQvalue
   };
 
   /// the PrSMs of a FLASHTnT PrSM tsv that -out_id assigns: those readIdentifications_ uses (target protein, not a decoy precursor,
-  /// proteoform-level q-value in [0, @p id_fdr]), with the columns -out_id reports (empty where the file has no such column)
+  /// proteoform-level q-value in [0, @p id_fdr]) that have a proteoform mass, with the columns -out_id reports (empty where the file has no such column)
   std::vector<PrSM> readPrSMs_(const std::string& file, double id_fdr) const
   {
     static const std::vector<std::string> reported = {"PrSMIndex", "Scan", "RetentionTime", "ProteinAccession", "ProteinDescription", "ProteoformIndex",
@@ -245,8 +247,8 @@ protected:
       if (decoy_weight != col.end() && !StringUtils::trim(v[decoy_weight->second]).empty() && StringUtils::toDouble(v[decoy_weight->second]) != 0) continue;
       const double q = StringUtils::toDouble(StringUtils::trim(v[col["ProteoformLevelQvalue"]]));
       if (q < 0 || q > id_fdr) continue;
-      double mass = StringUtils::toDouble(v[col["PrecursorMass"]]);
-      if (!(mass > 0)) mass = StringUtils::toDouble(v[col["ProteoformMass"]]);
+      // the proteoform mass: a PrSM without one (-1) names no mass, and its precursor mass may be another ion's
+      const double mass = StringUtils::toDouble(v[col["ProteoformMass"]]);
       if (!(mass > 0)) continue;
       PrSM p{StringUtils::toDouble(v[col["RetentionTime"]]), mass, {}};
       for (const auto& c : reported)
@@ -449,18 +451,159 @@ protected:
     return 0.5 * (v[h] + *std::max_element(v.begin(), v.begin() + h));
   }
 
-  /// the retention time offset of a run to the first one at retention time @p rt: the median offset of the anchor features within 2 min
+  /// the retention time offset of a run to the first one at retention time @p rt: the median offset of the anchor features within 2 min;
+  /// with none there, interpolated linearly between the medians of the (up to 5) nearest anchors on either side, or the nearest side's
+  /// median at the ends of the gradient
   static double offset_(const std::vector<std::pair<double, double>>& anchors, double rt)
   {
+    if (anchors.empty()) return 0;
     const auto lo = std::lower_bound(anchors.begin(), anchors.end(), std::make_pair(rt - 2.0, -1e300));
     const auto hi = std::upper_bound(anchors.begin(), anchors.end(), std::make_pair(rt + 2.0, 1e300));
     std::vector<double> v;
     for (auto it = lo; it != hi; ++it) v.push_back(it->second);
-    if (v.empty())
+    if (!v.empty()) return median_(v);
+    // lo == hi: anchors before lo are left of rt, from lo on right of it
+    const auto side = [](auto first, auto last, double& at) {
+      std::vector<double> o, t;
+      for (auto it = first; it != last; ++it) { o.push_back(it->second); t.push_back(it->first); }
+      at = median_(t);
+      return median_(o);
+    };
+    const Size left = lo - anchors.begin(), right = anchors.end() - lo;
+    double tl = 0, tr = 0;
+    if (left == 0) return side(lo, lo + std::min<Size>(5, right), tr);
+    if (right == 0) return side(lo - std::min<Size>(5, left), lo, tl);
+    const double ol = side(lo - std::min<Size>(5, left), lo, tl), orr = side(lo, lo + std::min<Size>(5, right), tr);
+    return tr > tl ? ol + (orr - ol) * (rt - tl) / (tr - tl) : 0.5 * (ol + orr);
+  }
+
+  /// the anchors of run @p r to run 0: (apex in run r, offset to run 0), sorted by apex. Features pair up by mass alone (sameMass_) with
+  /// apexes up to 30 min apart, each pair weighted by 1 / the larger number of features of that mass the two runs have within those 30 min
+  /// (abundant proteoforms elute in several features). Over 2-min bins of run 0's retention time, a pair votes for its offset +- 0.5 min
+  /// (0.1-min grid); the offset curve is the path through the bins with the most votes whose offset changes by at most 1 min from bin to
+  /// bin (dynamic programming). A bin counts only when its best offset has at least 3 votes and 5x the chance votes (the bin's pairs spread
+  /// evenly over the 60-min offset range, 1 min wide); the anchors are the pairs within 0.5 min of the curve in those bins, one per feature
+  /// of either run (the one closest to the curve). Offsets of chance pairs spread over the range; those of the true pairs lie on the curve.
+  struct AlignmentStats { Size pairs = 0, unique_pairs = 0, bins = 0, informative_bins = 0; double largest_gap = 0, min_offset = 0, max_offset = 0; };
+  static std::vector<std::pair<double, double>> alignRun_(const std::vector<Feature>& ref, const std::vector<Feature>& run, AlignmentStats& st)
+  {
+    constexpr double max_offset = 30.0, bin_width = 2.0, grid = 0.1, vote_half = 0.5, max_step = 1.0, anchor_tol = 0.5;
+    const double iso = Constants::ISOTOPE_MASSDIFF_55K_U;
+    std::vector<std::pair<double, Size>> by_mass; // run 0 features by mass
+    for (Size i = 0; i < ref.size(); ++i) by_mass.emplace_back(ref[i].mass, i);
+    std::sort(by_mass.begin(), by_mass.end());
+    std::vector<std::pair<double, Size>> run_by_mass;
+    for (Size j = 0; j < run.size(); ++j) run_by_mass.emplace_back(run[j].mass, j);
+    std::sort(run_by_mass.begin(), run_by_mass.end());
+    // the features of @p fs (by mass) of the same mass as m with apex within max_offset of t
+    const auto partners = [&](const std::vector<std::pair<double, Size>>& sorted, const std::vector<Feature>& fs, double m, double t) {
+      std::vector<Size> out;
+      const double w = iso + 20e-6 * m;
+      for (auto it = std::lower_bound(sorted.begin(), sorted.end(), std::make_pair(m - w, (Size)0)); it != sorted.end() && it->first <= m + w; ++it)
+      {
+        if (sameMass_(m, it->first) && std::abs(fs[it->second].apex - t) <= max_offset) out.push_back(it->second);
+      }
+      return out;
+    };
+    struct Pair { double t0, offset, weight; Size i, j; };
+    std::vector<Pair> pairs;
+    for (Size j = 0; j < run.size(); ++j)
     {
-      for (const auto& a : anchors) v.push_back(a.second);
+      const auto p0 = partners(by_mass, ref, run[j].mass, run[j].apex);
+      for (Size i : p0)
+      {
+        const Size n = std::max(p0.size(), partners(run_by_mass, run, ref[i].mass, ref[i].apex).size());
+        pairs.push_back({ref[i].apex, run[j].apex - ref[i].apex, 1.0 / n, i, j});
+        if (n == 1) ++st.unique_pairs;
+      }
     }
-    return median_(v);
+    st.pairs = pairs.size();
+    if (pairs.empty()) return {};
+    double tmin = 1e300, tmax = -1e300;
+    for (const auto& p : pairs) { tmin = std::min(tmin, p.t0); tmax = std::max(tmax, p.t0); }
+    const Size nb = (Size)((tmax - tmin) / bin_width) + 1, ng = (Size)std::lround(2 * max_offset / grid) + 1;
+    const int half = (int)std::lround(vote_half / grid), step = (int)std::lround(max_step / grid);
+    st.bins = nb;
+    std::vector<std::vector<double>> hist(nb, std::vector<double>(ng, 0.0));
+    std::vector<double> bin_weight(nb, 0.0);
+    const auto bin_of = [&](double t) { return std::min(nb - 1, (Size)((t - tmin) / bin_width)); };
+    const auto cell_of = [&](double o) { return (int)std::lround((o + max_offset) / grid); };
+    for (const auto& p : pairs)
+    {
+      const Size b = bin_of(p.t0);
+      hist[b][cell_of(p.offset)] += p.weight;
+      bin_weight[b] += p.weight;
+    }
+    // votes: per bin and offset, the weight of the pairs within +- vote_half; a bin informative if its best offset passes the chance rule
+    std::vector<std::vector<double>> votes(nb, std::vector<double>(ng, 0.0));
+    std::vector<bool> informative(nb, false);
+    for (Size b = 0; b < nb; ++b)
+    {
+      double run_sum = 0;
+      for (int g = -half; g < (int)ng + half; ++g)
+      {
+        if (g + half < (int)ng) run_sum += hist[b][g + half];
+        if (g - half - 1 >= 0) run_sum -= hist[b][g - half - 1];
+        if (g >= 0 && g < (int)ng) votes[b][g] = run_sum;
+      }
+      const double best = *std::max_element(votes[b].begin(), votes[b].end());
+      const double chance = bin_weight[b] * (2 * vote_half) / (2 * max_offset);
+      informative[b] = best >= 3.0 && best >= 5.0 * chance;
+      if (!informative[b]) std::fill(votes[b].begin(), votes[b].end(), 0.0);
+    }
+    // the path with the most votes, the offset changing by at most max_step per bin
+    std::vector<std::vector<double>> score(nb, std::vector<double>(ng, 0.0));
+    std::vector<std::vector<int>> from(nb, std::vector<int>(ng, -1));
+    score[0] = votes[0];
+    for (Size b = 1; b < nb; ++b)
+    {
+      for (int g = 0; g < (int)ng; ++g)
+      {
+        double best = -1;
+        int arg = g;
+        for (int h = std::max(0, g - step); h <= std::min((int)ng - 1, g + step); ++h)
+        {
+          // ties toward the smaller change of offset
+          if (score[b - 1][h] > best || (score[b - 1][h] == best && std::abs(h - g) < std::abs(arg - g))) { best = score[b - 1][h]; arg = h; }
+        }
+        score[b][g] = best + votes[b][g];
+        from[b][g] = arg;
+      }
+    }
+    std::vector<int> path(nb);
+    path[nb - 1] = (int)(std::max_element(score[nb - 1].begin(), score[nb - 1].end()) - score[nb - 1].begin());
+    for (Size b = nb - 1; b > 0; --b) path[b - 1] = from[b][path[b]];
+    // anchors: pairs on the curve in informative bins, one per feature of either run
+    std::vector<const Pair*> on;
+    for (const auto& p : pairs)
+    {
+      const Size b = bin_of(p.t0);
+      if (informative[b] && std::abs(p.offset - (path[b] * grid - max_offset)) <= anchor_tol) on.push_back(&p);
+    }
+    const auto dist = [&](const Pair* p) { return std::abs(p->offset - (path[bin_of(p->t0)] * grid - max_offset)); };
+    std::sort(on.begin(), on.end(), [&](const Pair* a, const Pair* b) { return dist(a) < dist(b); });
+    std::vector<bool> used0(ref.size(), false), used(run.size(), false);
+    std::vector<std::pair<double, double>> anchors;
+    for (const Pair* p : on)
+    {
+      if (used0[p->i] || used[p->j]) continue;
+      used0[p->i] = used[p->j] = true;
+      anchors.emplace_back(run[p->j].apex, p->offset);
+    }
+    std::sort(anchors.begin(), anchors.end());
+    double last = -1;
+    st.min_offset = 1e300; st.max_offset = -1e300;
+    for (Size b = 0; b < nb; ++b)
+    {
+      if (!informative[b]) continue;
+      ++st.informative_bins;
+      const double t = tmin + b * bin_width, o = path[b] * grid - max_offset;
+      st.min_offset = std::min(st.min_offset, o); st.max_offset = std::max(st.max_offset, o);
+      if (last >= 0) st.largest_gap = std::max(st.largest_gap, t - last - bin_width);
+      last = t;
+    }
+    if (st.informative_bins == 0) st.min_offset = st.max_offset = 0;
+    return anchors;
   }
 
   ExitCodes main_(int, const char**) override
@@ -507,18 +650,29 @@ protected:
       return ILLEGAL_PARAMETERS;
     }
 
-    // retention time alignment to the first run: anchors are the features matched (3 min, unaligned) in >= 80% of the runs and the first
+    // retention time alignment to the first run (alignRun_): offsets up to 30 min that change along the gradient
     std::vector<std::vector<std::pair<double, double>>> anchors(run_count); // per run: (its apex, offset to the first run), by apex
-    for (const auto& c : match_(runs, false, 3.0))
+    for (Size r = 1; r < run_count; ++r)
     {
-      if (c.runs.size() < 0.8 * run_count || c.runs.count(0) == 0) continue;
-      const double ref = runs[0][c.runs.at(0)].apex;
-      for (const auto& [r, i] : c.runs) anchors[r].emplace_back(runs[r][i].apex, runs[r][i].apex - ref);
+      AlignmentStats st;
+      anchors[r] = alignRun_(runs[0], runs[r], st);
+      OPENMS_LOG_INFO << "Alignment of " << completeBaseName_(in[r]) << " to " << completeBaseName_(in[0]) << ": " << st.pairs << " mass pairs ("
+                      << st.unique_pairs << " of a mass unique in both runs), " << st.informative_bins << " of " << st.bins
+                      << " 2-min bins with an offset, " << anchors[r].size() << " anchors, offset " << st.min_offset << " to " << st.max_offset
+                      << " min, largest gap " << st.largest_gap << " min" << endl;
+      if (anchors[r].size() < 20 || st.largest_gap > 10.0)
+      {
+        OPENMS_LOG_WARN << "Warning: the alignment of " << in[r] << " rests on " << anchors[r].size() << " anchors with gaps up to " << st.largest_gap
+                        << " min; its retention times are interpolated there" << endl;
+      }
     }
+    // the same anchors by the first run's retention time, to map an aligned apex back into a run
+    std::vector<std::vector<std::pair<double, double>>> anchors_ref(run_count);
     for (Size r = 0; r < run_count; ++r)
     {
-      std::sort(anchors[r].begin(), anchors[r].end());
-      for (auto& f : runs[r]) f.aligned = anchors[r].empty() ? f.apex : f.apex - offset_(anchors[r], f.apex);
+      for (auto& f : runs[r]) f.aligned = f.apex - offset_(anchors[r], f.apex);
+      for (const auto& [t, o] : anchors[r]) anchors_ref[r].emplace_back(t - o, o);
+      std::sort(anchors_ref[r].begin(), anchors_ref[r].end());
     }
     std::vector<Consensus> cons = match_(runs, true, 1.0);
     std::vector<Consensus> kept;
@@ -623,7 +777,7 @@ protected:
       for (Size k = 0; k < kept.size(); ++k)
       {
         const auto& s = summary[k];
-        const double center = (s.aligned + (anchors[r].empty() ? 0.0 : offset_(anchors[r], s.aligned))) * 60.0, half = s.half * 60.0;
+        const double center = (s.aligned + offset_(anchors_ref[r], s.aligned)) * 60.0, half = s.half * 60.0;
         targets.push_back({s.mass, center - half, center + half, s.zmin, s.zmax});
         owner.emplace_back(k, false);
         if (kept[k].runs.count(r) == 0 && mbr_fdr >= 0)
