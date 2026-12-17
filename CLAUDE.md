@@ -32,16 +32,31 @@ Every change under `src/` (engine, bridge, tests, `.cmake`) needs the owner's ap
 written; an approved plan that names the files and describes the change **is** that approval. A
 departure from the plan goes back to the owner. Ambiguous cases count as source changes.
 
-- **Five owner-approved edits sit inside the boundary**: `PeakGroup::updateSNR_` (`9721595ca4`, a
-  charge with no signal has SNR 0), `FLASHTnTAlgorithm`'s **prepared database** (ADR-0061 d.3):
-  `prepareDatabase()` holds `run()`'s database side moved as it was, and `setPreparedDatabase()` makes
-  `run()` reuse it read-only, and `FLASHTnTAlgorithm.cpp:1131` `if (! prepared_) setLogType(CMD);` (d.3 as
-  amended for push 4c: a prepared `run()` keeps its caller's log type), and **ADR-0067's fixed modifications**: every residue mass
+- **Eight owner-approved edits sit inside the boundary**: `PeakGroup::updateSNR_` (`9721595ca4`, a
+  charge with no signal has SNR 0; FDmerge has since taken it), `FLASHTnTAlgorithm`'s **prepared database** (ADR-0061 d.3):
+  `prepareDatabase()` holds `run()`'s database side moved as it was (since the OpenMS 3.6 merge, a `PreparedDatabase` owns the
+  `FLASHTaggerAlgorithm` whose gapped tags, mass ladders and reversed-sequence ladders FDmerge builds), and `setPreparedDatabase()`
+  makes `run()` reuse it read-only; `FLASHTaggerAlgorithm`'s **const getters** of those indexes, so the shared ones are only read;
+  `run()`'s `if (! prepared_) setLogType(CMD);` (d.3 as amended for push 4c: a prepared `run()` keeps its caller's log type);
+  **ADR-0067's fixed modifications**: every residue mass
   in FLASHTnT and FLASHAnnotator (Tagger, GappedTagger, Extender, `FLASHTnTAlgorithm`, Annotator, MassLadder, `ProteoformDatabase`,
   `FLASHTnTFile`) is read from a `FixedModifications` table (`fixed_mod`), never from `ResidueDB` directly; an empty table reads
-  `ResidueDB` live, and **ADR-0074's `FLASHAnnotatorAlgorithm::Result::explained_intensity`**: one appended field, the
-  peaks of accepted terminal envelopes summed once in `annotateOne_`. Everything else in FLASHDeconv/FLASHTnT is exactly as
-  Kyowon's FDmerge has it.
+  `ResidueDB` live. Two readers are left as FDmerge has them: `FLASHAnnotatorAlgorithm`'s average residue masses (the
+  `-oligomer` stoichiometry; the table holds no average masses) and `FLASHTnTAlgorithm`'s `scoringResidueMass` (the learned
+  scoring model's features); **ADR-0074's `FLASHAnnotatorAlgorithm::Result::explained_intensity`**: one appended field, the
+  peaks of accepted terminal envelopes summed once in `annotateOne_`; and **ADR-0075's `FLASHTnTAlgorithm::shiftedCandidateCount`**,
+  a public static taking the fixed modifications, with `blindModCount_` public; and `(void)thermo_profile;` in the
+  non-`WITH_THERMO_RAW` branch of `FLASHHelperClasses::loadExperiment` and `FLASHAnnotatorAlgorithm::loadSpectra` (OpenMS 3.6
+  builds the library with MSVC `/we4100`, and FLASHIda builds without Thermo RAW; for Kyowon to take). Everything else in
+  FLASHDeconv/FLASHTnT is exactly as Kyowon's FDmerge has it; FDmerge's own TOPP references (`TOPP_FLASHDeconv_9`,
+  `TOPP_FLASHTnT_1/2`, run by `cpp-tests`) show that these edits leave its results unchanged.
+- **OpenMS is 3.6.0 (FDmerge `4435ac2148`, merged 2026-12-16)**: no `OpenMS::String` (`std::string` and `StringUtils::`),
+  enums such as `SpectrumSettings::SpectrumType` are `enum class`, logging goes through thread-local streams that copy the
+  global stream's targets when a thread first logs (`getGlobalLogInfo()`; there is no `OpenMS_Log_info`), the library builds
+  with `/we4100 /we4189`, and the core links no Qt (`FLASHIda/Sha256.h` replaces `QCryptographicHash`).
+- **A prepared database is built for one ion-type set**: `prepareDatabase()` refuses `ion_type auto` (FDmerge resolves it from
+  the spectra in `run()`), and a prepared `run()` refuses other resolved ion types or other fixed modifications. FLASHIda
+  prepares one search per ion-type set with `ion_type` given.
 - **A prepared `run()` must never write the shared state**: it binds the mass ladders `const` and skips
   `preparePrecursorWindows`/`clearPrecursorWindows` (an unlisted precursor mass is swept: the same
   windows). `run()` keeps its results until `releaseResults()`, and FLASHTnTAlgorithm's copy
@@ -282,7 +297,7 @@ keep reading pre-2026-09 run folders. The FLASHDeconv side is inside the boundar
 - A C++ test runs only if it is in **both** the yml's `--target` list and its `ctest -R`
   alternation; `executables.cmake` alone gets you nothing.
 - Fixtures load from `../../FlashIDA/test-data` relative to the build dir; test exes land in
-  `<build>/src/tests/class_tests/bin/` and need the 5-DLL set (incl. `zlib.dll`) on Windows.
+  `<build>/src/tests/class_tests/bin/` and need `OpenMS.dll`, `OpenSwathAlgo.dll`, `zlib.dll` and `zip.dll` beside them on Windows (no Qt since OpenMS 3.6; libzip is a DLL in the contrib).
 - **Drive acquisitions only through `FLASHIda_TestHelpers.h::runInterleaved`**, the mirror of C#
   `PushScanAndDrainFull`; a hand-rolled drive loop is a defect even if correct.
 - **Every drive calls `waitForSearchIdle()` after every `processScan`** (ADR-0062), so it sees the

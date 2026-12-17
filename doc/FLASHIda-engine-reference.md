@@ -95,7 +95,15 @@ is airtight:
 > `a_factor_shifts_the_ratio_and_leaves_the_reported_channels_raw` and
 > `emptiness_is_judged_on_the_raw_value` pin both.
 
-⚠️ **Five owner-approved edits sit inside the boundary.** The fifth (ADR-0074 d.10, 2026-11-11) is one appended field,
+⚠️ **Eight owner-approved edits sit inside the boundary** (the list is in `OpenMS/CLAUDE.md`). Since the merge of
+FDmerge `4435ac2148` (OpenMS 3.6.0, 2026-12-16) they sit on FDmerge's rewritten FLASHTnT: its `run()` builds the gapped tags,
+the mass ladders (with terminal modifications and window deltas) and native mode's reversed-sequence ladders in a
+`FLASHTaggerAlgorithm` and resolves `ion_type auto` from the spectra, so `PreparedDatabase` owns that `FLASHTaggerAlgorithm`,
+`FLASHTaggerAlgorithm` gained const getters of the three indexes (the seventh edit), and a prepared database is built for one
+ion-type set (`prepareDatabase()` refuses `auto`; a prepared `run()` refuses other ion types). FDmerge's new residue-mass reads
+(the Extender's theoretical mass, the best candidate's prefix sums, the precursor-ladder Met, the raw annotation's
+`getProteoformMass`) take the fixed modifications; the `-oligomer` average masses and `scoringResidueMass` stay as FDmerge has
+them. The eighth is `(void)thermo_profile;` where FDmerge reads the parameter only under `WITH_THERMO_RAW` (MSVC `/we4100`). The sixth is ADR-0075's `shiftedCandidateCount`, a public static taking the fixed modifications. The fifth (ADR-0074 d.10, 2026-11-11) is one appended field,
 `FLASHAnnotatorAlgorithm::Result::explained_intensity`: the intensity of the peaks `annotateOne_` already flags in
 `terminal_peaks` (every peak of an accepted terminal envelope), summed once, so envelopes that share peaks, as z, z+1 and
 z+2 do, are not counted twice. No existing value changes. The first is `PeakGroup::updateSNR_` (`fix(TOPDOWN)`
@@ -106,7 +114,7 @@ above the real charges. It then became the representative charge, and `buildMS2`
 centre of −5.5. The fix gives a charge with no signal SNR 0. It is a separate commit so Kyowon can take
 it into FDmerge or reject it; nothing was pushed to `FDmerge` itself.
 
-The third (ADR-0061 d.3 as amended for push 4c, 2026-11-07) is one line, `FLASHTnTAlgorithm.cpp:1131`
+The third (ADR-0061 d.3 as amended for push 4c, 2026-11-07) is one line, the first of `run()`:
 `setLogType(CMD);` → `if (! prepared_) setLogType(CMD);`: a prepared `run()` keeps its caller's log type, so the
 real-time workers (`ProgressLogger::NONE`) print nothing per MS2; an offline run never prepares and is unchanged.
 
@@ -677,7 +685,7 @@ or legacy fallback.
 - **`identification` gates MS2 matching; its `characterization` block gates MS3** (ADR-0061).
   `Config::identification()` returns an `IdentificationConfig`: `sequence` (from
   `identification.reference.sequence`, refused empty), `method`, `refine`, `has_refine_block`,
-  `flashtnt` (`FlashTnTSettings`: `min_length`, `max_length`, `allow_gap`, `max_aa_in_gap`,
+  `flashtnt` (`FlashTnTSettings`: `min_length`, `max_length` (`allow_gap`/`max_aa_in_gap` retired with FDmerge's FLASHTnT),
   `fixed_mod`, `max_blind_mod_count`, `max_mod_mass`), `fixed_mods` (ADR-0067: the table of `flashtnt.fixed_mod`,
   built at load) and `enabled()` (= non-empty sequence). Read
   sites: `config_.identification().sequence` (was `characterization().protein_sequence`),
@@ -1543,8 +1551,8 @@ any copy you find is stale by construction; `../CLAUDE.md` owns how the two are 
 Tests read fixtures from `../../FlashIDA/test-data` relative to the **build directory**, so the
 FlashIDA submodule must be checked out and the build dir must sit directly under `OpenMS/` with
 `FlashIDA/` beside it — that is what makes the `"../../FlashIDA/test-data/…"` literals resolve.
-Test exes land in `<build>/src/tests/class_tests/bin/`, not `<build>/bin/`. **Staging the 5-DLL set
-beside them (including `zlib.dll`) is Windows-only** — on Linux the equivalent is
+Test exes land in `<build>/src/tests/class_tests/bin/`, not `<build>/bin/`. **Staging `OpenMS.dll`, `OpenSwathAlgo.dll`, `zlib.dll` and `zip.dll`
+beside them (no Qt since OpenMS 3.6) is Windows-only** — on Linux the equivalent is
 rpath/`LD_LIBRARY_PATH` to `libOpenMS.so`, and there is no `zlib.dll` at all.
 
 **Drive acquisitions only through `FLASHIda_TestHelpers.h::runInterleaved`** — the C++ mirror of
