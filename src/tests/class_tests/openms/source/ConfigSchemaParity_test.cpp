@@ -374,27 +374,14 @@ START_SECTION(EveryKey_ParsesToOnDiskValue)
   TEST_EQUAL(cfg.level(2).sweep_order == SweepOrder::Random, true)
   TEST_EQUAL(cfg.level(3).sweep_order == SweepOrder::Random, true)
   TEST_EQUAL(cfg.level(2).min_charge, j["identification"]["characterization"]["min_fragment_charge"].get<int>())
-  // ADR-0069: both yield gate blocks, every key non-default in the reference and different between the two, so a dropped
-  // or crossed key fails here.
-  auto yieldGateMatches = [](const std::optional<YieldGateConfig>& g, const nlohmann::json& jg) {
-    TEST_EQUAL(g.has_value(), true)
-    TEST_EQUAL(jg.is_object(), true)
-    if (!g || !jg.is_object()) return;
-    // ADR-0076: the C# layer writes model; the full reference keeps "bond_yield" (model "w" is refused there under its
-    // precursor_charges "multiplexed"), and Config_SchemaProjection_test covers "w".
-    TEST_EQUAL(jg["model"].get<std::string>(), std::string(g->model == YieldModel::W ? "w" : "bond_yield"))
-    TEST_REAL_SIMILAR(g->threshold, jg["threshold"].get<double>())
-    TEST_REAL_SIMILAR(g->coefficients.intercept, jg["intercept"].get<double>())
-    TEST_REAL_SIMILAR(g->coefficients.fragment_intensity, jg["fragment_intensity"].get<double>())
-    TEST_REAL_SIMILAR(g->coefficients.precursor_intensity, jg["precursor_intensity"].get<double>())
-    TEST_REAL_SIMILAR(g->coefficients.precursor_charge, jg["precursor_charge"].get<double>())
-    TEST_REAL_SIMILAR(g->coefficients.mass_ratio, jg["mass_ratio"].get<double>())
-    TEST_REAL_SIMILAR(g->coefficients.fragment_iso_cos, jg["fragment_iso_cos"].get<double>())
-  };
-  yieldGateMatches(cfg.characterization().yield_gate, j["identification"]["characterization"]["yield_gate"]);
-  yieldGateMatches(cfg.quantification().ms3_yield_gate, j["quantification"]["ms3_yield_gate"]);
-  TEST_NOT_EQUAL(j["identification"]["characterization"]["yield_gate"]["threshold"].get<double>(),
-                 j["quantification"]["ms3_yield_gate"]["threshold"].get<double>())
+  // ADR-0082: the reference writes the characterization yield_gate as null (its multiplexed / separate charges are refused
+  // with a gate) and no quantification.ms3_yield_gate (removed). The new keys are proven in Config_SchemaProjection_test.
+  {
+    const nlohmann::json& jc = j["identification"]["characterization"];
+    TEST_EQUAL(!jc.contains("yield_gate") || jc["yield_gate"].is_null(), true)
+    TEST_EQUAL(cfg.characterization().yield_gate.has_value(), false)
+    TEST_EQUAL(j.contains("quantification") && j["quantification"].contains("ms3_yield_gate"), false)
+  }
   {
     const std::string mode = j["identification"]["characterization"]["mode"].get<std::string>();
     const bool on = mode != "off";

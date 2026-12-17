@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <string>
 
@@ -805,6 +806,12 @@ namespace OpenMS
     push_(cmd);
   }
 
+  void ScanCommandQueue::pushAll(const std::vector<ScanCommand>& cmds)
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    for (const ScanCommand& c : cmds) push_(c);
+  }
+
   void ScanCommandQueue::push_(ScanCommand cmd)
   {
     // Backstop only -- the builders already did this at construction, which is what makes the
@@ -839,9 +846,12 @@ namespace OpenMS
   {
     for (int p = 0; p < 4; ++p)
     {
-      if (!queues_[p].empty())
+      while (!queues_[p].empty())
       {
         ScanCommand cmd = queues_[p].front();
+        // ADR-0082: a gated MS3 is decided here, at the head, before it is registered pending or commits anything. A
+        // refused one has left the queue (with its sweep's other variants): take the next head.
+        if (send_gate_ != nullptr && cmd.msn_level == 3 && !ms3_gate_plans_.empty() && !gateMs3_(cmd)) continue;
         queues_[p].pop_front();
         cmd.dequeue_timestamp_ms = static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -893,6 +903,7 @@ namespace OpenMS
 
   void ScanCommandQueue::forgetQueued_(int scan_id)
   {
+    ms3_gate_plans_.erase(scan_id);   // ADR-0082: a gated MS3 that leaves the queue unsent (expired, cancelled)
     adjustable_.erase(scan_id);
     rescue_.erase(scan_id);
     decision_info_.erase(scan_id);
@@ -1028,6 +1039,13 @@ namespace OpenMS
     }
   }
 
+  std::string ScanCommandQueue::peekMS3Proteoform(int scan_id) const
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    auto it = ms3_cmd_proteoform_.find(scan_id);
+    return it == ms3_cmd_proteoform_.end() ? std::string() : it->second;
+  }
+
   std::string ScanCommandQueue::takeMS3Proteoform(int scan_id)
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -1133,6 +1151,7 @@ namespace OpenMS
     {
       ms3_item_of_.erase(id);
       ms3_cmd_proteoform_.erase(id);
+      ms3_gate_plans_.erase(id);   // ADR-0082
     }
   }
 
@@ -1163,6 +1182,176 @@ namespace OpenMS
       e->second.committed_owner_nominals.insert({it.owner_precursor_id, it.nominal});
     }
     if (--it.commands_left <= 0) e->second.items.erase(item);
+  }
+
+  // --- The MS3 send gate (ADR-0082) ---
+
+  void ScanCommandQueue::registerMs3Gate(int scan_id, Ms3GatePlan plan)
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (send_gate_ == nullptr) return;
+    auto c = gate_plan_count_.find(plan.parent_id);
+    if (c == gate_plan_count_.end())
+    {
+      c = gate_plan_count_.emplace(plan.parent_id, 0).first;
+      gate_plan_order_.push_back(plan.parent_id);
+      // Bounded: a parent's MS3 are all planned within one dispatch, long before 20,000 later parents.
+      while (gate_plan_order_.size() > 20000)
+      {
+        gate_plan_count_.erase(gate_plan_order_.front());
+        gate_plan_order_.pop_front();
+      }
+      c = gate_plan_count_.find(plan.parent_id);
+    }
+    plan.plan_pos = ++c->second;
+    ms3_gate_plans_[scan_id] = std::move(plan);
+  }
+
+  std::vector<Ms3GateRecord> ScanCommandQueue::takeMs3GateRecords()
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    std::vector<Ms3GateRecord> out;
+    out.swap(gate_records_);
+    return out;
+  }
+
+  std::vector<Ms3Refused> ScanCommandQueue::takeMs3Refused()
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    std::vector<Ms3Refused> out;
+    out.swap(ms3_refused_inbox_);
+    return out;
+  }
+
+  bool ScanCommandQueue::gateMs3_(ScanCommand& cmd)
+  {
+    auto g = ms3_gate_plans_.find(cmd.scan_id);
+    if (g == ms3_gate_plans_.end()) return true;   // not gated: a Q MS3, a sweep's production MS3, a test's command
+    Ms3GateRecord rec;
+    rec.plan = std::move(g->second);
+    ms3_gate_plans_.erase(g);
+    rec.cmd = cmd;
+    rec.model_sha8 = send_gate_->modelSha8();
+    const std::vector<double>& thresholds = send_gate_->thresholds();
+    rec.list_length = static_cast<int>(thresholds.size());
+
+    // The unit the list counts (d.4): the proteoform's registry entry under per_proteoform, else the precursor id.
+    int* sent_count = nullptr;
+    const auto m = ms3_item_of_.find(cmd.scan_id);
+    if (m != ms3_item_of_.end())
+    {
+      auto e = ms3_entries_.find(m->second.first);
+      if (e != ms3_entries_.end())
+      {
+        rec.unit_kind = "proteoform";
+        rec.unit = e->first;
+        sent_count = &e->second.gate_sent;
+      }
+    }
+    if (sent_count == nullptr)
+    {
+      rec.unit_kind = "precursor";
+      rec.unit = rec.plan.precursor_id;
+      sent_count = &gate_sent_by_precursor_[rec.plan.precursor_id];
+    }
+
+    // The 42 inputs and W at this dequeue, every variant of a sweep with its own (the gate's leaf mutex, under ours).
+    rec.eval = send_gate_->evaluate(rec.plan, cmd.scan_id);
+
+    if (rec.plan.sweep_group_id > 0 && rec.plan.sweep_head_sent)
+    {
+      // A later variant of a sweep whose first variant was sent: it follows (d.6), and does not count again.
+      rec.decision = "decided_by_sweep_head";
+      rec.sent = true;
+      rec.sent_before = rec.plan.sweep_sent_before;
+      rec.threshold = rec.plan.sweep_threshold;
+    }
+    else
+    {
+      rec.sent_before = *sent_count;
+      rec.threshold = (*sent_count >= 0 && static_cast<size_t>(*sent_count) < thresholds.size())
+                          ? thresholds[static_cast<size_t>(*sent_count)]
+                          : std::numeric_limits<double>::quiet_NaN();
+      const Ms3SendDecision d = Ms3SendGate::decide(rec.eval.w_live, thresholds, *sent_count);
+      rec.decision = ms3SendDecisionName(d);
+      rec.sent = (d == Ms3SendDecision::Sent);
+      if (rec.sent)
+      {
+        ++*sent_count;   // only a sent MS3 counts; a sweep counts once, at its first variant
+        if (rec.plan.sweep_group_id > 0)
+          for (auto& [id, other] : ms3_gate_plans_)
+            if (other.sweep_group_id == rec.plan.sweep_group_id)
+            {
+              other.sweep_head_sent = true;
+              other.sweep_threshold = rec.threshold;
+              other.sweep_sent_before = rec.sent_before;
+            }
+      }
+    }
+
+    const bool sent = rec.sent;
+    const double w_live = rec.eval.w_live;
+    const int sweep = rec.plan.sweep_group_id;
+    gate_records_.push_back(std::move(rec));
+    if (sent)
+    {
+      cmd.witness_probability = w_live;   // scan_commands.tsv's witness_probability: the W_live that sent it
+      return true;
+    }
+    refuseMs3_(cmd.scan_id, sweep);
+    return false;
+  }
+
+  void ScanCommandQueue::refuseMs3_(int scan_id, int sweep_group_id)
+  {
+    std::set<int> ids{scan_id};
+    if (sweep_group_id > 0)
+      for (const auto& [id, plan] : ms3_gate_plans_)
+        if (plan.sweep_group_id == sweep_group_id) ids.insert(id);
+
+    // Governed (ADR-0066): the refused MS3's item goes the way of an expired one -- the whole unsent item (a sweep's
+    // variants are one item) leaves the queue into the inbox the analysis thread undoes (its cleavage slot and 2x stamp).
+    const auto m = ms3_item_of_.find(scan_id);
+    if (m != ms3_item_of_.end())
+    {
+      const auto [eid, iid] = m->second;
+      auto e = ms3_entries_.find(eid);
+      if (e != ms3_entries_.end())
+      {
+        auto item = e->second.items.find(iid);
+        if (item != e->second.items.end())
+        {
+          if (!item->second.committed)
+          {
+            for (const auto& c : item->second.commands) ids.insert(c.scan_id);
+            removeQueuedMs3_(ids);
+            ms3_expired_inbox_.push_back(std::move(item->second));
+            ms3_expired_entries_.insert(eid);
+            e->second.items.erase(item);
+            return;
+          }
+          // A committed item cannot reach here (a sweep's later variants follow its sent head); for safety only its
+          // queued commands leave, as an expired variant of a committed item does.
+          int leaving = 0;
+          for (const int id : ids)
+          {
+            const auto q = ms3_item_of_.find(id);
+            if (q != ms3_item_of_.end() && q->second == std::make_pair(eid, iid)) ++leaving;
+          }
+          item->second.commands_left -= leaving;
+          if (item->second.commands_left <= 0) e->second.items.erase(item);
+        }
+      }
+      removeQueuedMs3_(ids);
+      return;
+    }
+
+    // Ungoverned: the analysis thread forgets the ids and drops the sweep's Exploration group (d.6).
+    removeQueuedMs3_(ids);
+    Ms3Refused r;
+    r.scan_ids.assign(ids.begin(), ids.end());
+    r.sweep_group_id = sweep_group_id;
+    ms3_refused_inbox_.push_back(std::move(r));
   }
 
   Ms3RegistrySnapshot ScanCommandQueue::ms3Snapshot(const Ms3ProteoformKey& key) const
@@ -1232,6 +1421,7 @@ namespace OpenMS
         {
           r.reconciled_scan_ids.push_back(c.scan_id);
           ms3_cmd_proteoform_.erase(c.scan_id);   // buildMS3 stashed it at build time
+          ms3_gate_plans_.erase(c.scan_id);       // ADR-0082: registered at planning, never pushed
         }
         r.reconciled.push_back(std::move(item));
         continue;

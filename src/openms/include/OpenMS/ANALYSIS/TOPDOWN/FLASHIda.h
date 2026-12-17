@@ -217,12 +217,15 @@ namespace OpenMS
     /// MS2 context cache keyed by MS3 tracking ID (for non-exploration identification)
     std::unordered_map<int, Exploration::MS2Context> ms2_context_cache_;
 
-    /// ADR-0079: the W trees, loaded once when a yield gate says `model: w` (null otherwise); the last MS1 whose
-    /// scan_results row was written; the MS1 buffer of the last 180 s (the gate's only new state); the parent-side values
-    /// each MS2's rows printed, by tracking id (a sweep winner's plan reads its own). All under analysis_mutex_.
+    /// ADR-0082: the W trees, loaded once when the method has a yield gate (null otherwise), and the MS3 send gate that
+    /// reads them (null without a yield gate). The gate holds the MS1 buffer of the last 180 s, the last MS1, the MS1
+    /// counter and d behind its own leaf mutex: the analysis thread feeds it (writeRows_) and reads it at planning
+    /// (fillWitnessPlan_), the drain reads it inside queue_.dequeue (queue_mutex_ -> the gate's mutex). Declared after
+    /// queue_, which only holds a pointer to it and never calls it while being destroyed.
     std::unique_ptr<WitnessModel> witness_model_;
-    WitnessLastMs1 witness_last_ms1_;
-    Ms1Buffer ms1_buffer_;
+    std::unique_ptr<Ms3SendGate> send_gate_;
+    /// The parent-side values each MS2's rows printed, by tracking id (a sweep winner's plan reads its own). Under
+    /// analysis_mutex_.
     std::unordered_map<std::string, WitnessParentRow> witness_parent_rows_;
     std::deque<std::string> witness_parent_order_;   ///< insertion order, to bound witness_parent_rows_
 
@@ -277,7 +280,8 @@ namespace OpenMS
     /// Leaf lock for precursor_id_by_tracking_.
     ///
     /// Lock hierarchy: analysis_mutex_ -> { queue_mutex_, precursor_map_mutex_, the IdaLogger stream
-    /// mutexes, the SearchPool's mutex }, all leaves. This one is taken ONLY inside the two accessors below, and neither of
+    /// mutexes, the SearchPool's mutex, the send gate's mutex }, all leaves except queue_mutex_, which has one edge of
+    /// its own: queue_mutex_ -> the send gate's mutex (ADR-0082: the drain decides a gated MS3 inside dequeue_). This one is taken ONLY inside the two accessors below, and neither of
     /// them calls anything -- that is what makes it a leaf and the hierarchy acyclic. Keep it that
     /// way: a queue callback that consulted this map would invert the edge.
     ///
@@ -339,6 +343,15 @@ namespace OpenMS
     {
       setPrecursorForTracking_(cmd.scan_id, precursor_id);
       queue_.push(cmd);
+    }
+
+    /// stampAndPush_ for an ungoverned MS3 plan (ADR-0082 d.6): stamp every command, then push them all in ONE queue
+    /// hold, so the drain -- which decides a CE sweep at its first variant -- never sees a sweep in part.
+    void stampAndPushAll_(const std::vector<ScanCommand>& cmds, int precursor_id)
+    {
+      if (cmds.empty()) return;
+      for (const ScanCommand& c : cmds) setPrecursorForTracking_(c.scan_id, precursor_id);
+      queue_.pushAll(cmds);
     }
 
     /// Publish exploration state for the drain's lock-free reads: the whole-run flag AND both
@@ -425,12 +438,23 @@ namespace OpenMS
     /// keep the stamp. Caller holds analysis_mutex_.
     void undoMs3Items_(const std::vector<Ms3PlanItem>& items, const std::set<std::pair<int, int>>& committed_owner_nominals);
 
-    /// Take the queue's expired governed items (cleanupExpired's inbox) and undo them with their entries' committed
-    /// nominals (a committed sibling keeps the stamp): their ids are forgotten, their MS2 contexts dropped. A no-op with
-    /// characterization.per_proteoform off. Caller holds analysis_mutex_.
+    /// Take the queue's expired governed items (cleanupExpired's inbox; ADR-0082: and the governed MS3 the send gate
+    /// refused) and undo them with their entries' committed nominals (a committed sibling keeps the stamp): their ids are
+    /// forgotten, their MS2 contexts dropped. First takes the refused ungoverned MS3 (undoRefusedMs3_). Caller holds
+    /// analysis_mutex_.
     void undoExpiredMs3_();
 
-    /// ADR-0079: an MS1 row's centroids and kind, for the W gate's buffer.
+    /// ADR-0082 d.6: take the ungoverned MS3 the send gate refused -- forget their ids and MS2 contexts and drop their
+    /// sweep's Exploration group, then republish the exploration state. A no-op without a send gate. Caller holds
+    /// analysis_mutex_.
+    void undoRefusedMs3_();
+
+    /// ADR-0082 d.10: write the send gate's decisions the queue handed out -- one ms3_gate.tsv row each, an [MS3-W] event
+    /// per refusal (unit, W_live, threshold, reason; a w_not_finite one as a warning). Called by the drain, outside
+    /// queue_mutex_; takes no analysis_mutex_.
+    void writeMs3GateRecords_(const std::vector<Ms3GateRecord>& records);
+
+    /// An MS1 row's centroids and kind, for the send gate's buffer.
     struct Ms1ForBuffer
     {
       const double* mz = nullptr;
@@ -439,22 +463,21 @@ namespace OpenMS
       SurveyKind kind;
     };
 
-    /// Write one scan's scan_results row and identification rows, then keep the W gate's state (ADR-0079): an MS1 row
-    /// becomes the last MS1 and, with @p ms1, enters the MS1 buffer at its resolve_ts; an MS2 row's parent-side values are
+    /// Write one scan's scan_results row and identification rows, then feed the send gate (ADR-0082): an MS1 row becomes
+    /// its last MS1 and counts, and, with @p ms1, enters its buffer at its resolve_ts; an MS2 row's parent-side values are
     /// kept by its tracking id. Every site that wrote these rows goes through here. Caller holds analysis_mutex_.
     void writeRows_(const IdaLogger::ScanRowDescriptor& row, const std::vector<IdaLogger::IdRowDescriptor>& id_rows,
                     const Ms1ForBuffer* ms1 = nullptr);
 
-    /// ADR-0079: the plan-level W inputs of a regular MS2 about to plan its MS3 (null when no W gate is configured).
+    /// ADR-0082: the plan-level send-gate inputs of a regular MS2 about to plan its MS3 (null without a send gate).
     std::unique_ptr<WitnessPlanContext> witnessContext_(const ScanCommand& parent_ctx, const DeconvolvedSpectrum* row_spec,
                                                         const IdaLogger::ScanRowDescriptor& results_row,
                                                         const std::string& parent_id_str);
-    /// ADR-0079: the plan-level W inputs of an MS2-sweep winner about to plan its MS3, from its own logged rows.
+    /// ADR-0082: the plan-level send-gate inputs of an MS2-sweep winner about to plan its MS3, from its own logged rows.
     std::unique_ptr<WitnessPlanContext> witnessWinnerContext_(const ScanCommand& winner_ms2);
-    /// ADR-0079: the plan time, the last MS1, the buffer selection and the eight peak features of a plan.
+    /// ADR-0082: the plan time, x_ms1_plan from the last MS1, the survey kind the send-time features read and the MS1
+    /// count of a plan, read from the send gate.
     void fillWitnessPlan_(WitnessPlanContext& ctx, const ScanCommand& parent_ms2);
-    /// ADR-0079: after an MS3 plan is pushed -- its ms3_gate.tsv rows and its [MS3-W] line.
-    void witnessAfterPlan_(const std::shared_ptr<WitnessGate>& gate);
 
     /// Test seam between a governed MS3 plan and its swap (replaceMs3Plan), so a test can commit an MS3 in exactly
     /// that gap. Empty in production; only FLASHIda_TestAccess.h sets it.

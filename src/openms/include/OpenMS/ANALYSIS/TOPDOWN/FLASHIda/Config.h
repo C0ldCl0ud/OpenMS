@@ -670,9 +670,8 @@ namespace OpenMS
     /// at most max_targets distinct cleavages per proteoform per run, and only window SNR > 1 candidates.
     bool per_proteoform = false;
 
-    /// characterization.yield_gate (ADR-0069). Unset: no yield gate, every plan exactly as before. Set: every
-    /// characterization MS3 plan, governed or not, in every mode, admits a target only when its predicted bond yield
-    /// reaches the threshold; a refused target hands its place on.
+    /// characterization.yield_gate (ADR-0082). Unset: no gate, every MS3 is sent as planned. Set: every characterization
+    /// MS3 is decided when the drain takes it, by W8's live witness probability against the unit's threshold list.
     std::optional<YieldGateConfig> yield_gate;
 
     /// characterization.order. Ranked (default): a plan's MS3 are sent in the planner's order. Random: in one
@@ -737,9 +736,6 @@ namespace OpenMS
     /// target, the rest the strongest unused labelled (fragment, charge) peaks. 1 = one window, ADR-0064 exactly. Read only
     /// under scan ms3 / both.
     int sps_windows = 1;
-    /// ADR-0069. The quantification MS3's own yield gate (its scans use ms_settings.ms3_quant, so its own coefficients).
-    /// Unset: no gate. Read only under scan ms3 / both.
-    std::optional<YieldGateConfig> ms3_yield_gate;
     /// Enabled and screening at MS2 ('Q' rostered, verdict buys 'R'): scan ms2 or both.
     bool screensAtMs2() const { return enabled && scan != QuantScan::Ms3; }
     /// Enabled and reading reporters at MS3 on a labelled fragment: scan ms3 or both.

@@ -40,6 +40,7 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Config.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Exploration.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/FragmentAnalysis.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3SendGate.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanCommand.h>
 #include <OpenMS/DATASTRUCTURES/StringUtils.h>
 
@@ -116,7 +117,7 @@ namespace OpenMS
     static constexpr const char* kScanResultsName = "scan_results.tsv";
     static constexpr const char* kIdentificationName = "identification.tsv";
     static constexpr const char* kPooledIdentificationName = "pooled_identification.tsv";
-    /// ADR-0079: the W gate's stream, one row per MS3 candidate a plan considered (sent or not); the sixth stream.
+    /// ADR-0082: the send gate's stream, one row per gate decision at an MS3's dequeue (sent or refused); the sixth stream.
     static constexpr const char* kMs3GateName = "ms3_gate.tsv";
     /// ADR-0080: the SPS pool's stream, one row per labelled (fragment, charge) peak of every quantification dispatch
     /// that bought an MS3; the seventh stream.
@@ -284,8 +285,7 @@ namespace OpenMS
       /// APPENDED last: the id rows are aggregate-initialised positionally up to flash_extender_score.
       bool closed_out = false;
       /// ADR-0064: what this identification bought at MS3 for quantification: "none" (nothing, or not a
-      /// quantification-MS3 run), "bought", "no_cysteine", "no_labelled_fragment", "yield_refused" (ADR-0069: the
-      /// quantification yield gate refused every eligible fragment). APPENDED last, as closed_out.
+      /// quantification-MS3 run), "bought", "no_cysteine", "no_labelled_fragment". APPENDED last, as closed_out.
       std::string quant_ms3 = "none";
     };
 
@@ -363,8 +363,14 @@ namespace OpenMS
     /// Write one pooled_identification.tsv row for a ProteoformModel update (trajectory log)
     void writePooledModelRow(const PooledModelDescriptor& r);
 
-    /// ADR-0079: write the ms3_gate.tsv rows of one MS3 plan's W gate, one per record (candidate target x CE variant).
-    void writeMs3GateRows(const WitnessGate& gate);
+    /// ADR-0082 d.10: write one ms3_gate.tsv row, a send-gate decision at an MS3's dequeue (every variant of a sweep):
+    /// identity (the planned tracking id, also when refused; the parent MS2; the unit; the sweep and variant), plan_ts,
+    /// send_ts, eval_us, sent_before, the threshold applied, the list length, w_static, d, w_live, the decision,
+    /// missing_inputs, the 42 inputs, the send buffer selection and the command cells the plan inputs read.
+    void writeMs3GateRow(const Ms3GateRecord& r);
+
+    /// The ms3_gate.tsv header, in the order writeMs3GateRow writes the cells.
+    static std::vector<std::string> ms3GateColumns();
 
     /// ADR-0080: write the quant_ms3.tsv rows of one quantification dispatch (@p parent_id the identification scan),
     /// one per SPS pool peak in pool order.
@@ -399,7 +405,7 @@ namespace OpenMS
     mutable std::mutex identification_tsv_mutex_;
     std::ofstream pooled_stream_;
     mutable std::mutex pooled_mutex_;
-    std::ofstream ms3_gate_stream_;          ///< ADR-0079
+    std::ofstream ms3_gate_stream_;          ///< ADR-0082
     mutable std::mutex ms3_gate_mutex_;
     std::ofstream quant_ms3_stream_;         ///< ADR-0080
     mutable std::mutex quant_ms3_mutex_;

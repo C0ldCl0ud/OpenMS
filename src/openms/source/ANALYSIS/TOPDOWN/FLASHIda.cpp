@@ -284,17 +284,18 @@ FLASHIda::FLASHIda(char* arg) :
     if (config_.level(2).monitor_ms1_enabled || config_.level(3).monitor_ms1_enabled || config_.identification().window_scan)
       monitor_deconv_ = std::make_unique<Deconvolution>(config_, config_.toleranceList());
 
-    // ADR-0079: the W trees, read once from share/OpenMS/FLASHIDA/ms3_w_gate.json when a yield gate says model w. A
-    // missing, unusable or other file (its SHA-256 is checked) refuses here (std::invalid_argument naming the path and the
-    // check): the run does not start with a gate the method asked for and the engine cannot evaluate.
+    // The W trees, read once from share/OpenMS/FLASHIDA/ms3_w_gate.json when the method has a yield gate (ADR-0082: its
+    // presence is the gate). A missing, unusable or other file (its SHA-256 is checked) refuses here
+    // (std::invalid_argument naming the path and the check): the run does not start with a gate the method asked for and
+    // the engine cannot evaluate. The send gate that reads them is attached to the queue before any thread runs: the
+    // drain decides every gated MS3 at its dequeue.
     {
-      const auto& cg = config_.characterization().yield_gate;
-      const auto& qg = config_.quantification().ms3_yield_gate;
-      if ((cg && cg->model == YieldModel::W) || (qg && qg->model == YieldModel::W))
+      if (config_.characterization().yield_gate)
       {
         witness_model_ = std::make_unique<WitnessModel>(WitnessModel::loadShipped());
-        exploration_.setWitnessModel(witness_model_.get());
-        // ADR-0079: an MS2-sweep winner's MS3 plan reads its context here (called under analysis_mutex_).
+        send_gate_ = std::make_unique<Ms3SendGate>(witness_model_.get(), *config_.characterization().yield_gate);
+        queue_.setSendGate(send_gate_.get());
+        // An MS2-sweep winner's MS3 plan reads its plan-level context here (called under analysis_mutex_).
         exploration_.setWitnessContextProvider([this](const ScanCommand& winner) { return witnessWinnerContext_(winner); });
       }
     }
@@ -923,9 +924,9 @@ FLASHIda::FLASHIda(char* arg) :
                                                config_.level(3).scans[0], config_.level(2).min_charge, 3,
                                                protein);
     int pushed = 0;
-    for (auto& c : next.commands)
+    stampAndPushAll_(next.commands, precursor_id);  // the re-dispatched MS3 keep the precursor's id, in one queue hold
+    for (const auto& c : next.commands)
     {
-      stampAndPush_(c, precursor_id);  // the re-dispatched MS3 keep the precursor's id, like the MS2 branch's
       child_ids.push_back(ScanCommandQueue::encode(c.scan_id));
       pushed++;
     }
@@ -1045,8 +1046,41 @@ FLASHIda::FLASHIda(char* arg) :
     publishExplorationState_();
   }
 
+  void FLASHIda::undoRefusedMs3_()
+  {
+    if (!send_gate_) return;
+    const std::vector<Ms3Refused> refused = queue_.takeMs3Refused();
+    if (refused.empty()) return;
+    for (const Ms3Refused& r : refused)
+    {
+      forgetTracking_(r.scan_ids);
+      for (int id : r.scan_ids) ms2_context_cache_.erase(id);
+      // A refused sweep was never received (it was decided at its first variant's dequeue): its group is forgotten whole.
+      if (r.sweep_group_id > 0 && !exploration_.dropGroup(r.sweep_group_id))
+        EventLine(EventLevel::Warn) << "[MS3-W-INVARIANT] group=" << r.sweep_group_id
+                                    << " not dropped (unknown, or a variant was received)";
+    }
+    // A dropped group must not leave exploration_active_ set: it would suppress the cycle-time MS1.
+    publishExplorationState_();
+  }
+
+  void FLASHIda::writeMs3GateRecords_(const std::vector<Ms3GateRecord>& records)
+  {
+    for (const Ms3GateRecord& r : records)
+    {
+      logger_.writeMs3GateRow(r);
+      if (r.sent) continue;
+      EventLine ev(r.decision == ms3SendDecisionName(Ms3SendDecision::WNotFinite) ? EventLevel::Warn : EventLevel::Info);
+      ev << "[MS3-W] id=" << ScanCommandQueue::encode(r.cmd.scan_id) << " parent=" << r.plan.parent_id
+         << " unit=" << r.unit_kind << ':' << r.unit << " sent_before=" << r.sent_before << '/' << r.list_length
+         << " w_live=" << r.eval.w_live << " threshold=" << r.threshold << " reason=" << r.decision;
+      if (r.plan.sweep_group_id > 0) ev << " sweep=" << r.plan.sweep_group_id;
+    }
+  }
+
   void FLASHIda::undoExpiredMs3_()
   {
+    undoRefusedMs3_();   // ADR-0082: the ungoverned MS3 the send gate refused
     if (!config_.characterization().per_proteoform) return;   // the inbox is only ever filled by governed items
     const Ms3Expired expired = queue_.takeMs3Expired();
     if (expired.items.empty()) return;
@@ -1063,7 +1097,7 @@ FLASHIda::FLASHIda(char* arg) :
   {
     const uint64_t resolve_ts = logger_.writeScanResultRow(row);
     for (const auto& r : id_rows) logger_.writeIdentificationRow(r);
-    if (!witness_model_) return;   // ADR-0079: the state below is the W gate's only
+    if (!send_gate_) return;   // the state below is the send gate's only (ADR-0082)
 
     if (row.ms_level == 2)
     {
@@ -1095,12 +1129,13 @@ FLASHIda::FLASHIda(char* arg) :
     }
 
     // The last MS1: any MS1 row (a survey, a Monitor or a Window MS1, any CV), its masses and summed per-charge
-    // intensities as the row prints them, stamped with the row's resolve_ts. With its centroids, it enters the buffer.
+    // intensities as the row prints them, stamped with the row's resolve_ts; it counts for the queue inputs. With its
+    // centroids, it enters the send gate's buffer.
     if (row.ms_level == 1)
     {
-      witness_last_ms1_.resolve_ts = resolve_ts;
-      witness_last_ms1_.tracking_id = row.tracking_id;
-      witness_last_ms1_.masses.clear();
+      WitnessLastMs1 last;
+      last.resolve_ts = resolve_ts;
+      last.tracking_id = row.tracking_id;
       if (row.deconv_spectrum != nullptr)
         for (size_t i = 0; i < row.deconv_spectrum->size(); ++i)
         {
@@ -1109,74 +1144,61 @@ FLASHIda::FLASHIda(char* arg) :
           double sum = 0.0;
           for (int z = lo; z <= hi; ++z)
             if (pg.getChargeIntensity(z) > 0) sum += asLoggedSig6(pg.getChargeIntensity(z));
-          witness_last_ms1_.masses.emplace_back(asLoggedSig6(pg.getMonoMass()), sum);
+          last.masses.emplace_back(asLoggedSig6(pg.getMonoMass()), sum);
         }
-      if (ms1 != nullptr)
+      if (ms1 == nullptr)
       {
-        // SPEC 3: every centroid as received with intensity > 0, m/z ascending, 64-bit; the ion current their sum.
-        BufferedSurvey s;
-        s.tracking_id = row.tracking_id;
-        s.resolve_ts = resolve_ts;
-        s.kind = ms1->kind;
-        s.mz.reserve(static_cast<size_t>(std::max(ms1->length, 0)));
-        s.intensity.reserve(static_cast<size_t>(std::max(ms1->length, 0)));
-        bool sorted = true;
-        for (int i = 0; i < ms1->length; ++i)
-        {
-          if (!(ms1->intensity[i] > 0)) continue;
-          if (!s.mz.empty() && ms1->mz[i] < s.mz.back()) sorted = false;
-          s.mz.push_back(ms1->mz[i]);
-          s.intensity.push_back(ms1->intensity[i]);
-          s.ion_current += ms1->intensity[i];
-        }
-        if (!sorted)
-        {
-          std::vector<size_t> o(s.mz.size());
-          for (size_t i = 0; i < o.size(); ++i) o[i] = i;
-          std::stable_sort(o.begin(), o.end(), [&s](size_t a, size_t b) { return s.mz[a] < s.mz[b]; });
-          std::vector<double> mz(o.size()), it(o.size());
-          for (size_t i = 0; i < o.size(); ++i)
-          {
-            mz[i] = s.mz[o[i]];
-            it[i] = s.intensity[o[i]];
-          }
-          s.mz.swap(mz);
-          s.intensity.swap(it);
-        }
-        s.centroid_count = s.mz.size();
-        ms1_buffer_.add(std::move(s));
+        send_gate_->onMs1(last, nullptr);
+        return;
       }
+      // SPEC 3: every centroid as received with intensity > 0, m/z ascending, 64-bit; the ion current their sum.
+      BufferedSurvey s;
+      s.tracking_id = row.tracking_id;
+      s.resolve_ts = resolve_ts;
+      s.kind = ms1->kind;
+      s.mz.reserve(static_cast<size_t>(std::max(ms1->length, 0)));
+      s.intensity.reserve(static_cast<size_t>(std::max(ms1->length, 0)));
+      bool sorted = true;
+      for (int i = 0; i < ms1->length; ++i)
+      {
+        if (!(ms1->intensity[i] > 0)) continue;
+        if (!s.mz.empty() && ms1->mz[i] < s.mz.back()) sorted = false;
+        s.mz.push_back(ms1->mz[i]);
+        s.intensity.push_back(ms1->intensity[i]);
+        s.ion_current += ms1->intensity[i];
+      }
+      if (!sorted)
+      {
+        std::vector<size_t> o(s.mz.size());
+        for (size_t i = 0; i < o.size(); ++i) o[i] = i;
+        std::stable_sort(o.begin(), o.end(), [&s](size_t a, size_t b) { return s.mz[a] < s.mz[b]; });
+        std::vector<double> mz(o.size()), it(o.size());
+        for (size_t i = 0; i < o.size(); ++i)
+        {
+          mz[i] = s.mz[o[i]];
+          it[i] = s.intensity[o[i]];
+        }
+        s.mz.swap(mz);
+        s.intensity.swap(it);
+      }
+      s.centroid_count = s.mz.size();
+      send_gate_->onMs1(last, &s);
     }
   }
 
   void FLASHIda::fillWitnessPlan_(WitnessPlanContext& ctx, const ScanCommand& parent_ms2)
   {
-    ctx.eval_start = std::chrono::steady_clock::now();
     ctx.plan_ts = EngineClock::nowMs();
     ctx.survey_id = std::string(parent_ms2.parent_scan_id);
     ctx.mass_ms2 = parent_ms2.num_stages > 0 ? asLoggedFixed4(parent_ms2.mono_mass) : std::numeric_limits<double>::quiet_NaN();
-    // x_ms1_plan: the last MS1 row (any kind) resolved at or before t; missing before the first one.
-    if (witness_last_ms1_.resolve_ts > 0 && witness_last_ms1_.resolve_ts <= ctx.plan_ts)
-    {
-      ctx.x_ms1_plan = witnessMs1Plan(witness_last_ms1_, ctx.mass_ms2);
-      ctx.last_ms1_id = witness_last_ms1_.tracking_id;
-      ctx.last_ms1_ts = witness_last_ms1_.resolve_ts;
-    }
-    // SPEC 3-5: the surveys of the parent's survey kind in [t - 180 s, t], and the precursor's eight peak features.
-    const Ms1Buffer::Selection sel = ms1_buffer_.select(ctx.survey_id, ctx.plan_ts);
-    ctx.buffer_kind_from = sel.kind_from;
-    ctx.scan_range_lo = sel.lo;
-    ctx.scan_range_hi = sel.hi;
-    ctx.buffer_surveys = sel.surveys.size();
-    ctx.buffer_centroids = sel.centroids;
-    if (!sel.surveys.empty())
-    {
-      ctx.buffer_first_resolve_ts = sel.surveys.front()->resolve_ts;
-      ctx.buffer_last_resolve_ts = sel.surveys.back()->resolve_ts;
-      ctx.buffer_last_survey_id = sel.surveys.back()->tracking_id;
-    }
-    ctx.pk3 = std::isnan(ctx.mass_ms2) ? PeakFeatures{180.0, 180.0, 180.0, static_cast<double>(sel.surveys.size()), 0, 0, 0, 0}
-                                      : planPeakFeatures(sel, ctx.mass_ms2, ctx.plan_ts);
+    // x_ms1_plan from the last MS1 row (any kind) resolved at or before t (missing before the first one); the survey kind
+    // the send-time peak features will read, fixed now (ADR-0082 d.3); the MS1 count surveys_since_plan starts from.
+    const Ms3SendGate::PlanView v = send_gate_->planView(ctx.survey_id, ctx.mass_ms2, ctx.plan_ts);
+    ctx.x_ms1_plan = v.x_ms1_plan;
+    ctx.last_ms1_id = v.last_ms1_id;
+    ctx.last_ms1_ts = v.last_ms1_ts;
+    ctx.buffer_kind = v.kind;
+    ctx.ms1_resolved_at_plan = v.ms1_resolved;
   }
 
   std::unique_ptr<WitnessPlanContext> FLASHIda::witnessContext_(const ScanCommand& parent_ctx,
@@ -1184,7 +1206,7 @@ FLASHIda::FLASHIda(char* arg) :
                                                                 const IdaLogger::ScanRowDescriptor& results_row,
                                                                 const std::string& parent_id_str)
   {
-    if (!witness_model_) return nullptr;
+    if (!send_gate_) return nullptr;
     auto ctx = std::make_unique<WitnessPlanContext>();
     ctx->parent_id = parent_id_str;
     ctx->parent_path = "regular";
@@ -1198,7 +1220,7 @@ FLASHIda::FLASHIda(char* arg) :
 
   std::unique_ptr<WitnessPlanContext> FLASHIda::witnessWinnerContext_(const ScanCommand& winner_ms2)
   {
-    if (!witness_model_) return nullptr;
+    if (!send_gate_) return nullptr;
     auto ctx = std::make_unique<WitnessPlanContext>();
     ctx->parent_id = ScanCommandQueue::encode(winner_ms2.scan_id);
     ctx->parent_path = "sweep_winner";
@@ -1206,19 +1228,6 @@ FLASHIda::FLASHIda(char* arg) :
     if (it != witness_parent_rows_.end()) ctx->parent = it->second;   // not found: every parent input missing -> failed
     fillWitnessPlan_(*ctx, winner_ms2);
     return ctx;
-  }
-
-  void FLASHIda::witnessAfterPlan_(const std::shared_ptr<WitnessGate>& gate)
-  {
-    if (!gate) return;
-    logger_.writeMs3GateRows(*gate);
-    int sent = 0;
-    for (const WitnessRecord& r : gate->records) sent += r.tracking_id.empty() ? 0 : 1;
-    EventLine() << "[MS3-W] parent=" << gate->ctx.parent_id << " path=" << gate->ctx.parent_path
-                << " candidates=" << gate->candidates << " rows=" << gate->records.size() << " sent_commands=" << sent
-                << " threshold=" << formatSig6(gate->threshold) << " apply=" << (gate->apply ? 1 : 0)
-                << " model=" << (gate->model != nullptr ? gate->model->sha8() : std::string("none"))
-                << " buffer_surveys=" << gate->ctx.buffer_surveys << " eval_us=" << gate->eval_us;
   }
 
   int FLASHIda::waitForSearchIdle()
@@ -1300,7 +1309,8 @@ FLASHIda::FLASHIda(char* arg) :
       // scan number), so one attribution line precedes it naming the precursor, the scan's tracking id and number.
       // ADR-0062: a search worker already ran the measuring half (searchNextLevel) on a copy of this
       // spectrum; only the acquiring half runs here. Inline (no pool) it is today's single call.
-      // ADR-0079: the plan-level W inputs, when a yield gate says model w (completed from the search's match inside).
+      // The plan-level inputs of the send gate, when the method has a yield gate (completed from the search's match
+      // inside); every MS3 the dispatch builds is registered with the queue's gate before it is pushed (ADR-0082).
       std::unique_ptr<WitnessPlanContext> wctx = witnessContext_(parent_ctx, row_spec, results_row, parent_id_str);
       if (searched != nullptr)
       {
@@ -1337,9 +1347,10 @@ FLASHIda::FLASHIda(char* arg) :
         // ADR-0080: the pool of a dispatch that bought, after its commands are pushed (their ids are minted by then).
         if (!quant_ms3.commands.empty()) logger_.writeQuantMs3Rows(parent_id_str, precursor_id, quant_ms3.pool_rows);
       }
-      for (auto& c : ms3_targeting.commands)
+      // P5: MS3 children inherit the parent MS2's precursor_id. ADR-0082 d.6: the plan in one queue hold.
+      stampAndPushAll_(ms3_targeting.commands, precursor_id);
+      for (const auto& c : ms3_targeting.commands)
       {
-        stampAndPush_(c, precursor_id);  // P5: MS3 children inherit the parent MS2's precursor_id
         child_ids.push_back(ScanCommandQueue::encode(c.scan_id));
         commands_pushed++;
       }
@@ -1354,8 +1365,6 @@ FLASHIda::FLASHIda(char* arg) :
       }
       // ADR-0066: a governed MS3 plan is swapped in as the proteoform's live plan (its contexts cached there).
       if (ms3_targeting.governed) commands_pushed += pushGovernedMs3_(*ms3_targeting.governed, precursor_id, child_ids);
-      // ADR-0079: the plan's ms3_gate.tsv rows and its [MS3-W] line.
-      witnessAfterPlan_(ms3_targeting.witness);
     }
 
     // ADR-0061 d.7: a searched MS2 whose FLASHTnT number reaches the threshold closes its species out, keyed on the
@@ -1528,10 +1537,7 @@ FLASHIda::FLASHIda(char* arg) :
                                    bool dropped, IdaLogger::ScanRowDescriptor& results_row,
                                    std::vector<IdaLogger::IdRowDescriptor>& id_rows)
   {
-    for (auto& c : expl_result.commands)
-    {
-      stampAndPush_(c, precursor_id);
-    }
+    stampAndPushAll_(expl_result.commands, precursor_id);   // ADR-0082 d.6: one queue hold (a cascaded MS3 plan whole)
     // Seed the parent-MS2 context of every MS3 this group dispatched, so each one identifies when it
     // returns on the regular MS3 path. Empty unless the group cascaded to MS3.
     for (const auto& [ms3_scan_id, parent_ms2_context] : expl_result.ms2_context_cache)
@@ -1539,7 +1545,6 @@ FLASHIda::FLASHIda(char* arg) :
     // ADR-0066: the group's governed next-level plan, swapped in; its inserted ids join the group's children.
     int governed_pushed = 0;
     if (expl_result.governed) governed_pushed = pushGovernedMs3_(*expl_result.governed, precursor_id, expl_result.child_ids);
-    witnessAfterPlan_(expl_result.witness);   // ADR-0079: a sweep winner's MS3 plan
     // ADR-0071 amendment: a completed MS2 sweep one of whose pre-scans found a proteoform, and which sends no
     // production scan (that scan buys as any 'R' does), buys its Window scans once, here, on the completing pre-scan.
     int window_bought = 0;
@@ -2113,14 +2118,10 @@ FLASHIda::FLASHIda(char* arg) :
       if (exploration_.isExplorationVariant(parent_tracking_id))
       {
         auto expl_result = exploration_.feedResult(parent_tracking_id, mzs, ints, length, rt, queue_, &tracker_, precursor_id);
-        for (auto& c : expl_result.commands)
-        {
-          stampAndPush_(c, precursor_id);
-        }
+        stampAndPushAll_(expl_result.commands, precursor_id);   // ADR-0082 d.6: one queue hold
         // ADR-0066: a governed plan, swapped in (an MS3 group's completion makes none today; kept with the other sites).
         int governed_pushed = 0;
         if (expl_result.governed) governed_pushed = pushGovernedMs3_(*expl_result.governed, precursor_id, expl_result.child_ids);
-        witnessAfterPlan_(expl_result.witness);   // ADR-0079: a sweep winner's MS3 plan
         // Seed the parent-MS2 context of the production MS3 a completed MS3 group re-acquires (overrides
         // set); that scan is not a variant, so it returns on the regular MS3 path and needs the lookup.
         for (const auto& [ms3_scan_id, parent_ms2_context] : expl_result.ms2_context_cache)
@@ -2372,9 +2373,9 @@ FLASHIda::FLASHIda(char* arg) :
     // Do not add a cross-file interleaving assertion without revisiting this.
     // Every scan that reaches here was dispatched into a branch that filled results_row; the only
     // level that leaves without a row (MS1 selection==None) returned above, so write unconditionally.
-    // ADR-0079: an MS1 row hands the W gate's buffer its centroids and its kind, the five cells scan_commands.tsv logs
-    // for its command.
-    if (ms_level == 1 && witness_model_)
+    // An MS1 row hands the send gate's buffer its centroids and its kind, the five cells scan_commands.tsv logs for its
+    // command (ADR-0082: the eight peak features of an MS3 are read from it at the MS3's dequeue).
+    if (ms_level == 1 && send_gate_)
     {
       Ms1ForBuffer ms1;
       ms1.mz = mzs;
@@ -2589,6 +2590,9 @@ FLASHIda::FLASHIda(char* arg) :
     // What the survey that planned it decided it on, set at the swap; a one-shot take under queue_mutex_ like the
     // proteoform above. A command no survey decided has none.
     const std::optional<DecisionInfo> decision = queue_.takeDecisionInfo(out.scan_id);
+    // ADR-0082 d.10: the send gate's decisions this dequeue made (every gated MS3 it decided before the one it returned,
+    // refused or sent), written here, outside queue_mutex_: one ms3_gate.tsv row each, an [MS3-W] line per refusal.
+    if (send_gate_) writeMs3GateRecords_(queue_.takeMs3GateRecords());
     logger_.writeScanCommandRow(out, precursorIdForTracking_(out.scan_id), ms3pf, decision ? &*decision : nullptr);
     board_.onSent(out, precursorIdForTracking_(out.scan_id));   // ADR-0065: a dequeue is a commit
     return 1;

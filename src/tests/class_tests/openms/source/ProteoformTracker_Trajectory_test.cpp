@@ -48,10 +48,10 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/FragmentAnalysis.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/IdaLogger.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms2Params.h>
-#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3YieldModel.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ProteoformTracker.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanCommand.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanCommandQueue.h>
+#include <OpenMS/CHEMISTRY/ISOTOPEDISTRIBUTION/CoarseIsotopePatternGenerator.h>
 #include <OpenMS/SYSTEM/File.h>
 
 #include "FLASHIda_EventCapture.h"
@@ -227,8 +227,35 @@ namespace
     int ion_index;
     double mass;
     std::vector<int> charges;   ///< one entry: a single-peak group (no envelope); more: makeEnvelope
-    double iso_cos = -1.0;      ///< ADR-0069: >= 0 sets the group's isotope cosine (the yield model's input); < 0 leaves it
+    double iso_cos = -1.0;      ///< >= 0 sets the group's isotope cosine; < 0 leaves it
+    double peak_intensity = 0.0;   ///< > 0: every peak of the group at this intensity, summed per charge (withChargeIntensities)
   };
+
+  /// The averagine withChargeIntensities hands updateQscore: built once, over every fixture mass.
+  const FLASHHelperClasses::PrecalculatedAveragine& fixtureAveragine()
+  {
+    static const FLASHHelperClasses::PrecalculatedAveragine avg = [] {
+      CoarseIsotopePatternGenerator generator(100);
+      return FLASHHelperClasses::PrecalculatedAveragine(50.0, 20000.0, 25.0, generator, false);
+    }();
+    return avg;
+  }
+
+  /// @p pg with every peak at @p intensity and its per-charge intensities (getChargeIntensity, which the tracker ranks
+  /// MS3 candidates by) summed from them. A hand-built group has none: PeakGroup sums them only inside updateQscore, so it
+  /// is called here with min_cos 2, which no cosine reaches, so it returns right after the cosine, before any score is set.
+  /// The monoisotopic mass it recomputes from the peaks is put back.
+  void withChargeIntensities(PeakGroup& pg, double intensity)
+  {
+    const double mono_mass = pg.getMonoMass();
+    for (auto& lp : pg)
+    {
+      lp.intensity = static_cast<float>(intensity);
+      if (lp.isotopeIndex < 0) lp.isotopeIndex = 0;   // makeSyntheticPeakGroup leaves the default -1: the monoisotope
+    }
+    (void)pg.updateQscore({}, fixtureAveragine(), 2.0, 10e-6, false, {});
+    pg.setMonoisotopicMass(mono_mass);
+  }
 
   /// Feed ONE winner MS2 scan carrying @p frags (the winner match claims each, pooled verbatim) and finalize. With
   /// @p ambiguous the match carries one modification on residues 4..5, which b5, b6 and y6 contain and nothing brackets.
@@ -252,6 +279,7 @@ namespace
     {
       PeakGroup pg = (g.charges.size() == 1) ? makeSyntheticPeakGroup(g.mass / g.charges[0] + PROTON_MASS, g.mass, g.charges[0])
                                              : makeEnvelope(g.mass, g.charges);
+      if (g.peak_intensity > 0.0) withChargeIntensities(pg, g.peak_intensity);
       if (g.iso_cos >= 0.0) pg.setIsotopeCosine(static_cast<float>(g.iso_cos));
       d.push_back(pg);
       FragmentAnalysis::ProteoformMatch::FragmentMatch fm;
@@ -308,94 +336,26 @@ namespace
     return false;
   }
 
-  // ---- ADR-0069: the yield gate -------------------------------------------------------------------------------
-  /// The dispatching MS2 of the yield sections: stage 0 of every MS3 (precursor intensity, charge, mass).
-  ScanCommand yieldCtx()
-  {
-    ScanCommand ctx = makeMs2Ctx();
-    ctx.mono_mass = 10000.0;
-    ctx.precursor_intensity = 5.0e5;
-    ctx.stages[0].charge_state = 10;
-    return ctx;
-  }
-
-  /// openGate() plus the yield gate @p yg against @p ctx.
-  Ms3PlanGate yieldGate(const YieldGateConfig& yg, const ScanCommand& ctx)
-  {
-    Ms3PlanGate g = openGate();
-    g.yield = &yg;
-    g.ms_ctx = &ctx;
-    return g;
-  }
-
-  /// @p frags with the fragments named in @p low at isotope cosine @p low_iso and the rest at 0.99.
-  std::vector<GateFrag> withIsoCos(std::vector<GateFrag> frags, const std::set<std::pair<std::string, int>>& low, double low_iso)
-  {
-    for (GateFrag& g : frags) g.iso_cos = low.count({g.ion_type, g.ion_index}) ? low_iso : 0.99;
-    return frags;
-  }
-
-  /// The predicted bond yield of @p g as the planner computes it: intensity 0 (fixture groups carry none), its mass,
-  /// isotope cosine and ion index, stage 0 from @p ctx.
-  double yieldOf(const GateFrag& g, const ScanCommand& ctx)
-  {
-    FragmentAnalysis::FragmentScores s1;
-    s1.mono_mass = g.mass;
-    s1.iso_cos = g.iso_cos;
-    s1.precursor_intensity = 0.0;
-    return predictBondYield(YieldCoefficients{}, yieldInputsOf(ctx, s1, g.ion_index)).e;
-  }
-
-  /// A threshold between the yield of @p frags' fragment @p low (set below) and the lowest yield of every other fragment.
-  double thresholdBetween(const std::vector<GateFrag>& frags, const std::pair<std::string, int>& low, const ScanCommand& ctx)
-  {
-    const std::vector<GateFrag> set = withIsoCos(frags, {low}, 0.85);
-    double low_e = 0.0, high_e = std::numeric_limits<double>::max();
-    for (const GateFrag& g : set)
-    {
-      if (g.ion_type == low.first && g.ion_index == low.second) low_e = yieldOf(g, ctx);
-      else high_e = std::min(high_e, yieldOf(g, ctx));
-    }
-    if (!(low_e < high_e)) return -1.0;   // the fixture does not separate them: a threshold that admits all fails the sections
-    return std::sqrt(low_e * high_e);
-  }
-
-  int countOf(const std::string& hay, const std::string& needle)
-  {
-    int n = 0;
-    for (size_t pos = hay.find(needle); pos != std::string::npos; pos = hay.find(needle, pos + needle.size())) ++n;
-    return n;
-  }
-
   // ---- ADR-0073: the interleaved send order -------------------------------------------------------------------
-  /// @p frags with the masses and isotope cosines that make the list order the ranked order under a yield gate that
-  /// ranks by yield: a place down the list is 1500 Da heavier and 0.0375 lower in isotope cosine, and both lower the
-  /// predicted yield. (The model clips the cosine to [0.85, 1.0005], so the cosine alone cannot separate five places.)
-  std::vector<GateFrag> rankedFrags(std::vector<GateFrag> frags)
-  {
-    for (size_t i = 0; i < frags.size(); ++i)
-    {
-      frags[i].mass = 1000.0 + 1500.0 * static_cast<double>(i);
-      frags[i].iso_cos = 1.0 - 0.0375 * static_cast<double>(i);
-    }
-    return frags;
-  }
-
-  /// rankedFrags' claim: the predicted yields of @p frags fall strictly down the list and none is zero.
-  bool yieldsFall(const std::vector<GateFrag>& frags, const ScanCommand& ctx)
-  {
-    if (frags.empty() || !(yieldOf(frags.back(), ctx) > 0.0)) return false;
-    for (size_t i = 1; i < frags.size(); ++i)
-      if (!(yieldOf(frags[i - 1], ctx) > yieldOf(frags[i], ctx))) return false;
-    return true;
-  }
-
   /// A send order as text, "0 3 1 4 2", so a failed comparison prints both orders.
   std::string orderText(const std::vector<size_t>& order)
   {
     std::string out;
     for (size_t i : order) out += (out.empty() ? "" : " ") + std::to_string(i);
     return out;
+  }
+
+  /// @p frags with the masses and charge intensities that make the list order the ranked order: a place down the list is
+  /// 1500 Da heavier and ten times weaker per peak, so the intensity walk sends them in list order (a two-peak envelope
+  /// sums two peaks per charge, which a factor of ten still keeps strictly falling).
+  std::vector<GateFrag> rankedFrags(std::vector<GateFrag> frags)
+  {
+    for (size_t i = 0; i < frags.size(); ++i)
+    {
+      frags[i].mass = 1000.0 + 1500.0 * static_cast<double>(i);
+      frags[i].peak_intensity = 1000.0 * std::pow(10.0, static_cast<double>(frags.size() - 1 - i));
+    }
+    return frags;
   }
 
   /// A plan's ions in send order as text, "y6 b3 y5", one entry per target (under separate, one per charge).
@@ -417,74 +377,17 @@ namespace
   };
 
   /// The plan of @p frags under @p c with characterization.order @p order ("" = ranked), on a fresh tracker, behind a
-  /// yield gate every fragment clears (half the lowest yield) that ranks by yield.
+  /// gate that admits every isolatable charge (openGate) with @p c's snapshot.
   std::vector<Ms3Target> planInSendOrder(const SendOrderCase& c, const std::string& order, int precursor_id,
-                                         const std::vector<GateFrag>& frags, const ScanCommand& ctx)
+                                         const std::vector<GateFrag>& frags)
   {
     Config cfg{gateConfig(c.mode, c.budget, c.fragment_charges, order)};
     IdaLogger logger(cfg);
     ProteoformTracker tracker(cfg, logger);
     feedGateWinner(tracker, precursor_id, frags, /*ambiguous=*/false, c.sites);
-    YieldGateConfig by_yield;
-    by_yield.threshold = yieldOf(frags.back(), ctx) / 2.0;
-    Ms3PlanGate gate = yieldGate(by_yield, ctx);
+    Ms3PlanGate gate = openGate();
     gate.snapshot = c.snapshot;
     return tracker.planNextScans(precursor_id, &gate);
-  }
-}
-
-// ---- ADR-0079: the W ranking, against a stub tree -----------------------------------------------------------------
-namespace
-{
-  // One tree of 38 inputs, W by the isotope cosine (input 9) only: under 0.9 -> leaf -5 (W 0.0067), under 0.98 -> +3
-  // (W 0.9526), else +1 (W 0.7311). base_score 0.5: no intercept.
-  const char* kStubTree = R"({"learner":{"objective":{"name":"binary:logistic"},
-    "learner_model_param":{"num_feature":"38","base_score":"[5E-1]"},
-    "gradient_booster":{"name":"gbtree","model":{"gbtree_model_param":{"num_trees":"1"},"trees":[{
-      "left_children":[1,-1,3,-1,-1],"right_children":[2,-1,4,-1,-1],
-      "split_indices":[9,0,9,0,0],"split_conditions":[0.9,-5,0.98,3,1],
-      "default_left":[0,0,0,0,0],"categories_nodes":[]}]}}}})";
-
-  /// A W gate on @p model: every plan-level input present; a candidate's command composed by hand from its stage-1 scores
-  /// (stage 0 at fixed values), its ProForma "PEPT".
-  WitnessGate stubWitness(const WitnessModel& model, double threshold, bool rank_by_w)
-  {
-    WitnessGate wg;
-    wg.model = &model;
-    wg.threshold = threshold;
-    wg.rank_by_w = rank_by_w;
-    wg.ctx.parent = WitnessParentRow{1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
-    wg.ctx.x_ms1_plan = 1.0;
-    wg.compose = [](const WitnessCandidate& c) {
-      ScanCommand cmd{};
-      cmd.msn_level = 3;
-      cmd.num_stages = 2;
-      cmd.stages[0].charge_state = 10;
-      cmd.stages[0].collision_energy = 29.0;
-      cmd.stages[1].charge_state = std::abs(c.charge);
-      cmd.stages[1].collision_energy = 25.0;
-      cmd.mono_mass = 12000.0;
-      cmd.qscore = cmd.iso_cos = cmd.snr = cmd.precursor_intensity = 1.0;
-      cmd.mono_mass_s1 = 1000.0;
-      cmd.qscore_s1 = c.stage1_scores.qscore;
-      cmd.iso_cos_s1 = c.stage1_scores.iso_cos;
-      cmd.snr_s1 = c.stage1_scores.snr;
-      cmd.charge_snr_s1 = c.stage1_scores.charge_snr;
-      cmd.charge_cos_s1 = c.stage1_scores.charge_cos;
-      cmd.charge_score_s1 = c.stage1_scores.charge_score;
-      cmd.ppm_error_s1 = c.stage1_scores.ppm_error;
-      cmd.precursor_intensity_s1 = c.stage1_scores.precursor_intensity;
-      return std::vector<std::pair<ScanCommand, std::string>>{{cmd, std::string("PEPT")}};
-    };
-    return wg;
-  }
-
-  /// The first record of @p ion_type @p ion_index in @p wg, or null.
-  const WitnessRecord* recordOf(const WitnessGate& wg, const std::string& ion_type, int ion_index)
-  {
-    for (const WitnessRecord& r : wg.records)
-      if (r.ion_type == ion_type && r.ion_index == ion_index) return &r;
-    return nullptr;
   }
 }
 
@@ -1015,395 +918,6 @@ START_SECTION(gate_cap_counts_sent_cleavages_not_reacquisitions)
 END_SECTION
 
 /////////////////////////////////////////////////////////////
-// ADR-0069: the yield gate in the mapped planner. Fixture PeakGroups carry no charge intensity (every I_frag clips to
-// 372), so a fragment's predicted bond yield is set through its isotope cosine (GateFrag::iso_cos; the model's
-// steepest input) and its ion index; every charge of one fragment then has the same yield. yieldCtx() is the
-// dispatching MS2 every MS3 inherits stage 0 from.
-/////////////////////////////////////////////////////////////
-
-// T9. A yield gate whose threshold every target clears changes nothing, ungoverned (a gate with no snapshot) and
-// governed (a snapshot with nothing sent), under each mapped objective.
-// FAILS UNDER: a yield walk that re-orders or re-anchors an admitted fragment, or drops one it should admit.
-START_SECTION(yield_gate_open_equals_no_gate)
-{
-  const std::vector<GateFrag> two_amb{{"b", 6, 700.0, {2}}, {"y", 6, 900.0, {2}}};
-  const ScanCommand ctx = yieldCtx();
-  YieldGateConfig open_yield;
-  open_yield.threshold = 1e-12;
-  for (const std::string mode : {"ambiguity", "coverage", "fragments"})
-  {
-    Config cfg{gateConfig(mode, 10)};
-    IdaLogger logger(cfg);
-    ProteoformTracker tracker(cfg, logger);
-    if (mode == "ambiguity") feedGateWinner(tracker, 141, two_amb, /*ambiguous=*/true);
-    else feedGateWinner(tracker, 141, FOUR_FRAGS);
-
-    const std::vector<Ms3Target> today = tracker.planNextScans(141);
-    TEST_EQUAL(today.size(), (mode == "ambiguity") ? 2u : 4u)   // non-vacuity
-    Ms3PlanGate ungoverned = yieldGate(open_yield, ctx);
-    TEST_EQUAL(keysOf(tracker.planNextScans(141, &ungoverned)) == keysOf(today), true)
-    Ms3RegistrySnapshot snap;
-    snap.found = true;
-    Ms3PlanGate governed = yieldGate(open_yield, ctx);
-    governed.snapshot = &snap;
-    Ms3PlanGate governed_only = openGate();
-    governed_only.snapshot = &snap;
-    TEST_EQUAL(keysOf(tracker.planNextScans(141, &governed)) == keysOf(tracker.planNextScans(141, &governed_only)), true)
-  }
-}
-END_SECTION
-
-// T10. A yield-refused fragment hands its place on: budget 2, the plan's first fragment set below the threshold, the
-// plan is the next two, and one refused line names it.
-// FAILS UNDER: a refusal applied after the budget is spent (the plan would hold one target), or a refused fragment
-// still taking its place.
-START_SECTION(yield_refused_strongest_hands_its_place_on)
-{
-  const ScanCommand ctx = yieldCtx();
-  // The plan order, learnt with every fragment at the same isotope cosine (the order is the intensity order, which the
-  // cosine does not touch).
-  std::vector<std::pair<std::string, int>> order;
-  {
-    Config cfg{gateConfig("fragments", 10)};
-    IdaLogger logger(cfg);
-    ProteoformTracker tracker(cfg, logger);
-    feedGateWinner(tracker, 142, withIsoCos(FOUR_FRAGS, {}, 0.99));
-    for (const Ms3Target& t : tracker.planNextScans(142)) order.emplace_back(t.ion_type, t.ion_index);
-  }
-  TEST_EQUAL(order.size(), 4)
-  ABORT_IF(order.size() != 4)
-
-  Config cfg{gateConfig("fragments", 2)};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  feedGateWinner(tracker, 142, withIsoCos(FOUR_FRAGS, {order[0]}, 0.85));
-  const std::vector<Ms3Target> today = tracker.planNextScans(142);
-  TEST_EQUAL(today.size(), 2)
-  TEST_EQUAL(planHas(today, order[0].first, order[0].second), true)   // non-vacuity: ungated, it is planned
-
-  YieldGateConfig yg;
-  yg.rank_by = YieldRank::Intensity;   // the walk this section pins: strongest first, the next two take the place
-  yg.threshold = thresholdBetween(FOUR_FRAGS, order[0], ctx);
-  Ms3PlanGate gate = yieldGate(yg, ctx);
-  std::vector<Ms3Target> gated;
-  std::string log;
-  {
-    EventCapture cap;
-    gated = tracker.planNextScans(142, &gate);
-    log = cap.str();
-  }
-  TEST_EQUAL(gated.size(), 2)   // the place is still filled ...
-  TEST_EQUAL(planHas(gated, order[0].first, order[0].second), false)   // ... not by the refused fragment ...
-  TEST_EQUAL(planHas(gated, order[1].first, order[1].second), true)    // ... but by the next two
-  TEST_EQUAL(planHas(gated, order[2].first, order[2].second), true)
-  const std::string refused = "[MS3-YIELD] gate=characterization precursor_id=142 ion=" + order[0].first
-                              + std::to_string(order[0].second) + " charge=2 verdict=refused";
-  TEST_EQUAL(countOf(log, "[MS3-YIELD]"), 1)
-  TEST_EQUAL(countOf(log, refused), 1)
-}
-END_SECTION
-
-// T11. Governed, a yield-refused fragment takes no cleavage slot: one slot (max_targets 1), the first fragment refused,
-// the slot goes to the second.
-// FAILS UNDER: the yield test placed after room.admit (the slot would be spent on the refused fragment: empty plan).
-START_SECTION(governed_yield_refusal_takes_no_cleavage_slot)
-{
-  const ScanCommand ctx = yieldCtx();
-  std::vector<std::pair<std::string, int>> order;
-  {
-    Config cfg{gateConfig("fragments", 10)};
-    IdaLogger logger(cfg);
-    ProteoformTracker tracker(cfg, logger);
-    feedGateWinner(tracker, 143, withIsoCos(FOUR_FRAGS, {}, 0.99));
-    for (const Ms3Target& t : tracker.planNextScans(143)) order.emplace_back(t.ion_type, t.ion_index);
-  }
-  ABORT_IF(order.size() != 4)
-
-  Config cfg{gateConfig("fragments", 10)};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  feedGateWinner(tracker, 143, withIsoCos(FOUR_FRAGS, {order[0]}, 0.85));
-  Ms3RegistrySnapshot snap;
-  snap.found = true;
-  Ms3PlanGate slots_only = openGate();
-  slots_only.snapshot = &snap;
-  slots_only.max_targets = 1;
-  const std::vector<Ms3Target> one_slot = tracker.planNextScans(143, &slots_only);
-  TEST_EQUAL(one_slot.size(), 1)
-  ABORT_IF(one_slot.size() != 1)
-  TEST_EQUAL(one_slot[0].ion_type == order[0].first && one_slot[0].ion_index == order[0].second, true)   // non-vacuity
-
-  YieldGateConfig yg;
-  yg.rank_by = YieldRank::Intensity;   // the walk this section pins: strongest first, the second takes the slot
-  yg.threshold = thresholdBetween(FOUR_FRAGS, order[0], ctx);
-  Ms3PlanGate gate = yieldGate(yg, ctx);
-  gate.snapshot = &snap;
-  gate.max_targets = 1;
-  const std::vector<Ms3Target> gated = tracker.planNextScans(143, &gate);
-  TEST_EQUAL(gated.size(), 1)
-  ABORT_IF(gated.size() != 1)
-  TEST_EQUAL(gated[0].ion_type == order[1].first && gated[0].ion_index == order[1].second, true)
-}
-END_SECTION
-
-// T12. The yield walk runs on the charges the gate's other tests admitted, strongest first: b6 at 2+ and 3+, a charge
-// floor of 3, the yield admits 3+ and it anchors. Every charge refused: the fragment is refused, one line per charge
-// the walk tested (single mode tests until one passes, so here both).
-// FAILS UNDER: a walk over the unfiltered envelope (2+ would anchor), or a refusal that writes no line per charge.
-START_SECTION(yield_charge_walk_anchors_first_passing_charge)
-{
-  const ScanCommand ctx = yieldCtx();
-  Config cfg{gateConfig("fragments", 10)};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  feedGateWinner(tracker, 144, withIsoCos({{"b", 6, 700.0, {2, 3}}}, {}, 0.99));
-  YieldGateConfig open_yield;
-  open_yield.threshold = 1e-12;
-  Ms3PlanGate gate = yieldGate(open_yield, ctx);
-  gate.charge_floor = 3;
-  const std::vector<Ms3Target> walked = tracker.planNextScans(144, &gate);
-  TEST_EQUAL(walked.size(), 1)
-  ABORT_IF(walked.size() != 1)
-  TEST_EQUAL(walked[0].frag_charge, 3)
-
-  YieldGateConfig closed;
-  closed.threshold = 1e9;
-  Ms3PlanGate shut = yieldGate(closed, ctx);
-  std::string log;
-  {
-    EventCapture cap;
-    TEST_EQUAL(tracker.planNextScans(144, &shut).size(), 0)
-    log = cap.str();
-  }
-  TEST_EQUAL(countOf(log, "[MS3-YIELD] gate=characterization precursor_id=144 ion=b6 charge=2 verdict=refused"), 1)
-  TEST_EQUAL(countOf(log, "[MS3-YIELD] gate=characterization precursor_id=144 ion=b6 charge=3 verdict=refused"), 1)
-}
-END_SECTION
-
-// T13. Separate tests every charge: b6 at 2+, 3+ and 4+ is three scans when the yield admits, none and three refused
-// lines when it refuses. Single mode, admitted, writes no line at all.
-// FAILS UNDER: a separate walk that stops at the first admitted charge (one scan), or a refused charge still acquired.
-START_SECTION(separate_acquires_only_passing_charges)
-{
-  const ScanCommand ctx = yieldCtx();
-  Config cfg{gateConfig("fragments", 10, "separate")};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  feedGateWinner(tracker, 145, withIsoCos({{"b", 6, 700.0, {2, 3, 4}}}, {}, 0.99));
-  YieldGateConfig open_yield;
-  open_yield.threshold = 1e-12;
-  Ms3PlanGate open = yieldGate(open_yield, ctx);
-  std::string log;
-  {
-    EventCapture cap;
-    TEST_EQUAL(tracker.planNextScans(145, &open).size(), 3)
-    log = cap.str();
-  }
-  TEST_EQUAL(countOf(log, "[MS3-YIELD]"), 0)   // admitted MS3 write no line: their E is the row's
-  YieldGateConfig closed;
-  closed.threshold = 1e9;
-  Ms3PlanGate shut = yieldGate(closed, ctx);
-  {
-    EventCapture cap;
-    TEST_EQUAL(tracker.planNextScans(145, &shut).size(), 0)
-    log = cap.str();
-  }
-  TEST_EQUAL(countOf(log, "verdict=refused"), 3)
-}
-END_SECTION
-
-// T14. Multiplexed notches are not yield-tested: the walk stops at the anchor (2+), and 3+ and 4+ still ride as
-// notches, exactly as without the yield gate.
-// FAILS UNDER: notches drawn from the yield-admitted charges only (the target would carry none).
-START_SECTION(multiplexed_notches_are_untested)
-{
-  const ScanCommand ctx = yieldCtx();
-  Config cfg{gateConfig("fragments", 10, "multiplexed")};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  feedGateWinner(tracker, 146, withIsoCos({{"b", 6, 700.0, {2, 3, 4}}}, {}, 0.99));
-  YieldGateConfig open_yield;
-  open_yield.threshold = 1e-12;
-  Ms3PlanGate gate = yieldGate(open_yield, ctx);
-  const std::vector<Ms3Target> plan = tracker.planNextScans(146, &gate);
-  TEST_EQUAL(plan.size(), 1)
-  ABORT_IF(plan.size() != 1)
-  TEST_EQUAL(plan[0].frag_charge, 2)
-  std::set<int> notches;
-  for (const NotchCandidate& n : plan[0].notches) notches.insert(n.charge);
-  TEST_EQUAL(notches == std::set<int>({3, 4}), true)
-}
-END_SECTION
-
-// T15. The ungoverned yield gate (no snapshot, no spectrum, the dispatch's charge floor, the budget as its room) moves
-// the charge floor into the walk: today a 2+ fragment takes the one place and dispatch then skips it below the floor;
-// with the gate the 3+ fragment takes the place.
-// FAILS UNDER: an ungoverned gate that ignores the floor (the 2+ fragment would still take the place).
-START_SECTION(ungoverned_gate_moves_floor_into_the_walk)
-{
-  const ScanCommand ctx = yieldCtx();
-  Config cfg{gateConfig("fragments", 1)};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  feedGateWinner(tracker, 147, withIsoCos({{"b", 5, 550.0, {2}}, {"b", 6, 700.0, {3}}}, {}, 0.99));
-  const std::vector<Ms3Target> today = tracker.planNextScans(147);
-  TEST_EQUAL(today.size(), 1)
-  YieldGateConfig open_yield;
-  open_yield.threshold = 1e-12;
-  Ms3PlanGate gate = yieldGate(open_yield, ctx);
-  gate.charge_floor = 3;
-  gate.max_targets = 1;
-  const std::vector<Ms3Target> gated = tracker.planNextScans(147, &gate);
-  TEST_EQUAL(gated.size(), 1)
-  ABORT_IF(gated.size() != 1)
-  TEST_EQUAL(gated[0].frag_charge, 3)
-  TEST_EQUAL(planHas(gated, "b", 6), true)
-}
-END_SECTION
-
-// T16. rank_by yield (the default) walks a plan by predicted bond yield, highest first, and sends it in that order;
-// rank_by intensity keeps the strongest-first walk. Four fragments whose yield order is their intensity order reversed,
-// budget 2: yield plans the two highest yields, intensity the two strongest. With a threshold between the second and
-// third yield and room for all four, the plan is exactly the two above it and the two below are refused.
-// FAILS UNDER: a sort left on intensity (the yield plan would be the two strongest), or a ranking that lets a
-// below-threshold fragment in.
-START_SECTION(yield_rank_takes_the_highest_yield_first)
-{
-  const ScanCommand ctx = yieldCtx();
-  // The intensity order, learnt with every fragment at the same isotope cosine.
-  std::vector<std::pair<std::string, int>> order;
-  {
-    Config cfg{gateConfig("fragments", 10)};
-    IdaLogger logger(cfg);
-    ProteoformTracker tracker(cfg, logger);
-    feedGateWinner(tracker, 146, withIsoCos(FOUR_FRAGS, {}, 0.99));
-    for (const Ms3Target& t : tracker.planNextScans(146)) order.emplace_back(t.ion_type, t.ion_index);
-  }
-  TEST_EQUAL(order.size(), 4)
-  ABORT_IF(order.size() != 4)
-  // Isotope cosines rising against the intensity order: 0.05 a place outweighs the fragments' lengths and masses, so
-  // the yield order is the intensity order reversed. e[i] is the yield of order[i].
-  std::vector<GateFrag> frags = FOUR_FRAGS;
-  std::vector<double> e(4, 0.0);
-  for (GateFrag& g : frags)
-    for (size_t i = 0; i < 4; ++i)
-      if (g.ion_type == order[i].first && g.ion_index == order[i].second)
-      {
-        g.iso_cos = 0.85 + 0.05 * static_cast<double>(i);
-        e[i] = yieldOf(g, ctx);
-      }
-  const bool rising = e[0] > 0.0 && e[0] < e[1] && e[1] < e[2] && e[2] < e[3];
-  TEST_EQUAL(rising, true)   // non-vacuity: the two orders are opposite
-  ABORT_IF(!rising)
-  auto is = [](const Ms3Target& t, const std::pair<std::string, int>& k) { return t.ion_type == k.first && t.ion_index == k.second; };
-
-  for (const std::string mode : {"fragments", "coverage"})
-    for (const bool governed : {false, true})
-    {
-      Config cfg{gateConfig(mode, 2)};
-      IdaLogger logger(cfg);
-      ProteoformTracker tracker(cfg, logger);
-      feedGateWinner(tracker, 146, frags);
-      Ms3RegistrySnapshot snap;
-      snap.found = true;
-
-      YieldGateConfig by_yield;
-      by_yield.threshold = e[0] / 2.0;   // below every yield: the budget decides
-      Ms3PlanGate gate = yieldGate(by_yield, ctx);
-      if (governed) gate.snapshot = &snap;
-      const std::vector<Ms3Target> ranked = tracker.planNextScans(146, &gate);
-      TEST_EQUAL(ranked.size(), 2)
-      ABORT_IF(ranked.size() != 2)
-      TEST_EQUAL(is(ranked[0], order[3]), true)   // the highest yield, sent first
-      TEST_EQUAL(is(ranked[1], order[2]), true)
-
-      YieldGateConfig by_intensity = by_yield;
-      by_intensity.rank_by = YieldRank::Intensity;
-      Ms3PlanGate gate_i = yieldGate(by_intensity, ctx);
-      if (governed) gate_i.snapshot = &snap;
-      const std::vector<Ms3Target> strongest = tracker.planNextScans(146, &gate_i);
-      TEST_EQUAL(strongest.size(), 2)
-      ABORT_IF(strongest.size() != 2)
-      TEST_EQUAL(is(strongest[0], order[0]), true)
-      TEST_EQUAL(is(strongest[1], order[1]), true)
-    }
-
-  // A threshold between the second and third yield, room for all four.
-  {
-    Config cfg{gateConfig("fragments", 10)};
-    IdaLogger logger(cfg);
-    ProteoformTracker tracker(cfg, logger);
-    feedGateWinner(tracker, 147, frags);
-    YieldGateConfig yg;
-    yg.threshold = std::sqrt(e[1] * e[2]);
-    Ms3PlanGate gate = yieldGate(yg, ctx);
-    std::vector<Ms3Target> plan;
-    std::string log;
-    {
-      EventCapture cap;
-      plan = tracker.planNextScans(147, &gate);
-      log = cap.str();
-    }
-    TEST_EQUAL(plan.size(), 2)
-    ABORT_IF(plan.size() != 2)
-    TEST_EQUAL(is(plan[0], order[3]), true)
-    TEST_EQUAL(is(plan[1], order[2]), true)
-    TEST_EQUAL(countOf(log, "verdict=refused"), 2)
-  }
-}
-END_SECTION
-
-// T17. Ambiguity keeps its round-robin and orders each modification's containers by yield: one ambiguous modification,
-// two containers, the weaker one at the higher yield, budget 1.
-// FAILS UNDER: the per-modification list left on intensity under rank_by yield.
-START_SECTION(yield_rank_ambiguity_orders_each_modification_by_yield)
-{
-  const ScanCommand ctx = yieldCtx();
-  const std::vector<GateFrag> two_amb{{"b", 6, 700.0, {2}}, {"y", 6, 900.0, {2}}};
-  std::vector<std::pair<std::string, int>> order;
-  {
-    Config cfg{gateConfig("ambiguity", 10)};
-    IdaLogger logger(cfg);
-    ProteoformTracker tracker(cfg, logger);
-    feedGateWinner(tracker, 148, withIsoCos(two_amb, {}, 0.99), /*ambiguous=*/true);
-    for (const Ms3Target& t : tracker.planNextScans(148)) order.emplace_back(t.ion_type, t.ion_index);
-  }
-  TEST_EQUAL(order.size(), 2)
-  ABORT_IF(order.size() != 2)
-  std::vector<GateFrag> frags = two_amb;
-  double e_strong = 0.0, e_weak = 0.0;
-  for (GateFrag& g : frags)
-  {
-    const bool strong = g.ion_type == order[0].first && g.ion_index == order[0].second;
-    g.iso_cos = strong ? 0.85 : 1.0;
-    (strong ? e_strong : e_weak) = yieldOf(g, ctx);
-  }
-  TEST_EQUAL(e_strong > 0.0 && e_strong < e_weak, true)   // non-vacuity: the weaker container has the higher yield
-  ABORT_IF(!(e_strong > 0.0 && e_strong < e_weak))
-
-  Config cfg{gateConfig("ambiguity", 1)};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  feedGateWinner(tracker, 148, frags, /*ambiguous=*/true);
-  YieldGateConfig by_yield;
-  by_yield.threshold = e_strong / 2.0;
-  Ms3PlanGate gate = yieldGate(by_yield, ctx);
-  const std::vector<Ms3Target> ranked = tracker.planNextScans(148, &gate);
-  TEST_EQUAL(ranked.size(), 1)
-  ABORT_IF(ranked.size() != 1)
-  TEST_EQUAL(ranked[0].ion_type == order[1].first && ranked[0].ion_index == order[1].second, true)
-
-  YieldGateConfig by_intensity = by_yield;
-  by_intensity.rank_by = YieldRank::Intensity;
-  Ms3PlanGate gate_i = yieldGate(by_intensity, ctx);
-  const std::vector<Ms3Target> strongest = tracker.planNextScans(148, &gate_i);
-  TEST_EQUAL(strongest.size(), 1)
-  ABORT_IF(strongest.size() != 1)
-  TEST_EQUAL(strongest[0].ion_type == order[0].first && strongest[0].ion_index == order[0].second, true)
-}
-END_SECTION
-
-/////////////////////////////////////////////////////////////
 // ADR-0073. The interleaved send order: the rule alone, ProteoformTracker::interleavedOrder. Targets are indexed in
 // ranked order (0 is sent first under "ranked"); each turn goes to the group that has had the fewest fragments, and a
 // tie to the higher-ranked target.
@@ -1497,9 +1011,9 @@ END_SECTION
 
 /////////////////////////////////////////////////////////////
 // ADR-0073. The interleaved send order in the planner, on PEPTIDEK (L = 8). Every section plans one fixture twice,
-// characterization.order absent ("ranked") and "interleaved", behind a yield gate every fragment clears; rankedFrags
-// makes the ranked order the list order, which each section asserts first. The two plans hold the same targets
-// (decision 1); only the order differs.
+// characterization.order absent ("ranked") and "interleaved", behind a gate every fragment clears; rankedFrags makes
+// the ranked order the list order (by charge intensity), which each section asserts first. The two plans hold the same
+// targets (decision 1); only the order differs.
 /////////////////////////////////////////////////////////////
 
 // Three C-terminal fragments ranked above two N-terminal ones: ranked sends a terminus out before the other starts,
@@ -1508,16 +1022,13 @@ END_SECTION
 // FAILS UNDER: planNextScans without the interleave call; groups that are not the two termini.
 START_SECTION(interleaved_alternates_the_termini)
 {
-  const ScanCommand ctx = yieldCtx();
   const std::vector<GateFrag> frags = rankedFrags({{"y", 6, 0.0, {2}}, {"y", 5, 0.0, {2}}, {"y", 4, 0.0, {2}}, {"b", 3, 0.0, {2}}, {"b", 6, 0.0, {2}}});
-  TEST_EQUAL(yieldsFall(frags, ctx), true)
-  ABORT_IF(!yieldsFall(frags, ctx))
   for (const std::string mode : {"fragments", "coverage"})
   {
     SendOrderCase fixture;
     fixture.mode = mode;
-    const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 150, frags, ctx);
-    const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 150, frags, ctx);
+    const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 150, frags);
+    const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 150, frags);
     TEST_STRING_EQUAL(ionsText(ranked), "y6 y5 y4 b3 b6")   // precondition: the imposed rank
     ABORT_IF(ionsText(ranked) != "y6 y5 y4 b3 b6")
     TEST_EQUAL(keysOf(ranked) == keysOf(interleaved), true)   // the same plan
@@ -1531,15 +1042,12 @@ END_SECTION
 // FAILS UNDER: interleaving the choice instead of the send (b3 would take y4's place).
 START_SECTION(interleaved_never_changes_the_plan)
 {
-  const ScanCommand ctx = yieldCtx();
   const std::vector<GateFrag> frags = rankedFrags({{"y", 6, 0.0, {2}}, {"y", 5, 0.0, {2}}, {"y", 4, 0.0, {2}}, {"b", 3, 0.0, {2}}, {"b", 6, 0.0, {2}}});
-  TEST_EQUAL(yieldsFall(frags, ctx), true)
-  ABORT_IF(!yieldsFall(frags, ctx))
   SendOrderCase fixture;
   fixture.mode = "fragments";
   fixture.budget = 3;
-  const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 151, frags, ctx);
-  const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 151, frags, ctx);
+  const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 151, frags);
+  const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 151, frags);
   TEST_STRING_EQUAL(ionsText(ranked), "y6 y5 y4")   // precondition: the imposed rank, cut at the budget
   ABORT_IF(ionsText(ranked) != "y6 y5 y4")
   TEST_EQUAL(keysOf(ranked) == keysOf(interleaved), true)
@@ -1553,15 +1061,12 @@ END_SECTION
 // FAILS UNDER: one owner per container, or the order the round-robin chose the containers in (both: b3 b7 b4 y4 y5).
 START_SECTION(interleaved_counts_a_container_of_two_modifications_for_both)
 {
-  const ScanCommand ctx = yieldCtx();
   const std::vector<GateFrag> frags = rankedFrags({{"b", 3, 0.0, {2}}, {"b", 4, 0.0, {2}}, {"b", 7, 0.0, {2}}, {"y", 4, 0.0, {2}}, {"y", 5, 0.0, {2}}});
-  TEST_EQUAL(yieldsFall(frags, ctx), true)
-  ABORT_IF(!yieldsFall(frags, ctx))
   SendOrderCase fixture;
   fixture.mode = "ambiguity";
   fixture.sites = {{2, 3}, {5, 6}};
-  const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 152, frags, ctx);
-  const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 152, frags, ctx);
+  const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 152, frags);
+  const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 152, frags);
   TEST_STRING_EQUAL(ionsText(ranked), "b3 b4 b7 y4 y5")   // precondition: the imposed rank
   ABORT_IF(ionsText(ranked) != "b3 b4 b7 y4 y5")
   TEST_EQUAL(keysOf(ranked) == keysOf(interleaved), true)
@@ -1576,10 +1081,7 @@ END_SECTION
 // FAILS UNDER: counts that start at zero under a snapshot; a re-acquisition counted twice (b3 y6 b6 y5 y4).
 START_SECTION(interleaved_continues_from_the_committed_fragments)
 {
-  const ScanCommand ctx = yieldCtx();
   const std::vector<GateFrag> frags = rankedFrags({{"y", 6, 0.0, {2}}, {"y", 5, 0.0, {2}}, {"y", 4, 0.0, {2}}, {"b", 3, 0.0, {2}}, {"b", 6, 0.0, {2}}});
-  TEST_EQUAL(yieldsFall(frags, ctx), true)
-  ABORT_IF(!yieldsFall(frags, ctx))
   struct Committed
   {
     std::vector<Ms3Cleavage> sent;
@@ -1599,8 +1101,8 @@ START_SECTION(interleaved_continues_from_the_committed_fragments)
     SendOrderCase fixture;
     fixture.mode = "fragments";
     fixture.snapshot = &snap;
-    const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 153, frags, ctx);
-    const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 153, frags, ctx);
+    const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 153, frags);
+    const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 153, frags);
     TEST_STRING_EQUAL(ionsText(ranked), "y6 y5 y4 b3 b6")   // precondition: the imposed rank, whatever was sent
     ABORT_IF(ionsText(ranked) != "y6 y5 y4 b3 b6")
     TEST_EQUAL(keysOf(ranked) == keysOf(interleaved), true)
@@ -1617,10 +1119,7 @@ END_SECTION
 // a sent container counted for one modification, or a raw mass counted (both: y5 b3 y4 b4).
 START_SECTION(interleaved_ambiguity_counts_committed_fragments_by_what_they_contain)
 {
-  const ScanCommand ctx = yieldCtx();
   const std::vector<GateFrag> frags = rankedFrags({{"y", 5, 0.0, {2}}, {"b", 3, 0.0, {2}}, {"b", 4, 0.0, {2}}, {"y", 4, 0.0, {2}}});
-  TEST_EQUAL(yieldsFall(frags, ctx), true)
-  ABORT_IF(!yieldsFall(frags, ctx))
   struct Committed
   {
     std::vector<Ms3Cleavage> sent;
@@ -1643,8 +1142,8 @@ START_SECTION(interleaved_ambiguity_counts_committed_fragments_by_what_they_cont
     fixture.mode = "ambiguity";
     fixture.sites = {{2, 3}, {5, 6}};
     fixture.snapshot = &snap;
-    const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 154, frags, ctx);
-    const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 154, frags, ctx);
+    const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 154, frags);
+    const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 154, frags);
     TEST_STRING_EQUAL(ionsText(ranked), "y5 b3 b4 y4")   // precondition: the imposed rank, whatever was sent
     ABORT_IF(ionsText(ranked) != "y5 b3 b4 y4")
     TEST_EQUAL(keysOf(ranked) == keysOf(interleaved), true)
@@ -1658,113 +1157,16 @@ END_SECTION
 // FAILS UNDER: every scan taking a turn (y6 b3 y6 b3 y5), or a fragment counted once per charge.
 START_SECTION(interleaved_keeps_a_fragments_charges_together)
 {
-  const ScanCommand ctx = yieldCtx();
   const std::vector<GateFrag> frags = rankedFrags({{"y", 6, 0.0, {2, 3}}, {"y", 5, 0.0, {2}}, {"b", 3, 0.0, {2, 3}}});
-  TEST_EQUAL(yieldsFall(frags, ctx), true)
-  ABORT_IF(!yieldsFall(frags, ctx))
   SendOrderCase fixture;
   fixture.mode = "fragments";
   fixture.fragment_charges = "separate";
-  const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 155, frags, ctx);
-  const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 155, frags, ctx);
+  const std::vector<Ms3Target> ranked = planInSendOrder(fixture, "", 155, frags);
+  const std::vector<Ms3Target> interleaved = planInSendOrder(fixture, "interleaved", 155, frags);
   TEST_STRING_EQUAL(ionsText(ranked), "y6 y6 y5 b3 b3")   // precondition: the imposed rank, a scan per charge
   ABORT_IF(ionsText(ranked) != "y6 y6 y5 b3 b3")
   TEST_EQUAL(keysOf(ranked) == keysOf(interleaved), true)
   TEST_STRING_EQUAL(ionsText(interleaved), "y6 y6 b3 b3 y5")
-}
-END_SECTION
-
-// ADR-0079. The plan is ranked by W, once: every candidate scored, the highest W >= threshold take the places until
-// max_targets (2), sent in W order (ties: the planner's order); a candidate below the threshold is refused, one above it
-// that finds no place is not_chosen. The strongest fragment has the lowest W, the two weakest the highest.
-// FAILS UNDER: the planner's order kept (the two strongest sent), a refusal that takes a place, or a W recomputed per rank.
-START_SECTION(w_ranks_by_max_w)
-{
-  const ScanCommand ctx = yieldCtx();
-  std::vector<std::pair<std::string, int>> order;
-  {
-    Config cfg{gateConfig("fragments", 10)};
-    IdaLogger logger(cfg);
-    ProteoformTracker tracker(cfg, logger);
-    feedGateWinner(tracker, 160, withIsoCos(FOUR_FRAGS, {}, 0.99));
-    for (const Ms3Target& t : tracker.planNextScans(160)) order.emplace_back(t.ion_type, t.ion_index);
-  }
-  ABORT_IF(order.size() != 4)
-
-  Config cfg{gateConfig("fragments", 2)};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  std::vector<GateFrag> frags = withIsoCos(FOUR_FRAGS, {order[2], order[3]}, 0.97);   // W 0.9526
-  for (GateFrag& g : frags)                                                              // W 0.0067; order[1] keeps 0.99: W 0.7311
-    if (g.ion_type == order[0].first && g.ion_index == order[0].second) g.iso_cos = 0.85;
-  feedGateWinner(tracker, 160, frags);
-  const WitnessModel model = WitnessModel::parse(kStubTree, "stub", 38);
-  YieldGateConfig yg;
-  yg.model = YieldModel::W;
-  yg.rank_by = YieldRank::Yield;
-  yg.threshold = 0.5;
-  Ms3PlanGate gate = yieldGate(yg, ctx);
-  WitnessGate wg = stubWitness(model, 0.5, true);
-  gate.witness = &wg;
-  const std::vector<Ms3Target> plan = tracker.planNextScans(160, &gate);
-
-  ABORT_IF(plan.size() != 2)
-  TEST_EQUAL(plan[0].ion_type + std::to_string(plan[0].ion_index), order[2].first + std::to_string(order[2].second))
-  TEST_EQUAL(plan[1].ion_type + std::to_string(plan[1].ion_index), order[3].first + std::to_string(order[3].second))
-  for (const Ms3Target& t : plan) TEST_REAL_SIMILAR(t.witness_w, 1.0 / (1.0 + std::exp(-3.0)))
-  TEST_EQUAL(wg.candidates, 4)
-  const WitnessRecord* r0 = recordOf(wg, order[0].first, order[0].second);
-  const WitnessRecord* r1 = recordOf(wg, order[1].first, order[1].second);
-  const WitnessRecord* r2 = recordOf(wg, order[2].first, order[2].second);
-  const WitnessRecord* r3 = recordOf(wg, order[3].first, order[3].second);
-  ABORT_IF(r0 == nullptr || r1 == nullptr || r2 == nullptr || r3 == nullptr)
-  TEST_EQUAL(r0->reason, "below_threshold")
-  TEST_EQUAL(r1->reason, "not_chosen")
-  TEST_EQUAL(r2->reason, "sent")
-  TEST_EQUAL(r3->reason, "sent")
-  TEST_EQUAL(r2->w_rank, 1)
-  TEST_EQUAL(r3->w_rank, 2)
-  TEST_EQUAL(r1->w_rank, 3)
-  TEST_EQUAL(r0->w_rank, 4)
-  TEST_EQUAL(r0->planner_rank, 1)
-  for (const WitnessRecord& r : wg.records) TEST_EQUAL(r.bonds.n_uncovered >= 1, true)
-}
-END_SECTION
-
-// ADR-0079. rank_by intensity under model w: the planner's order, W only tests. The strongest fragment is refused and
-// takes no place, the next two are sent, the fourth (W above the threshold) is not_chosen.
-// FAILS UNDER: rank_by intensity ranked by W, or a refused fragment that takes a place.
-START_SECTION(w_intensity_walk_keeps_order)
-{
-  const ScanCommand ctx = yieldCtx();
-  std::vector<std::pair<std::string, int>> order;
-  {
-    Config cfg{gateConfig("fragments", 10)};
-    IdaLogger logger(cfg);
-    ProteoformTracker tracker(cfg, logger);
-    feedGateWinner(tracker, 161, withIsoCos(FOUR_FRAGS, {}, 0.99));
-    for (const Ms3Target& t : tracker.planNextScans(161)) order.emplace_back(t.ion_type, t.ion_index);
-  }
-  ABORT_IF(order.size() != 4)
-  const WitnessModel model = WitnessModel::parse(kStubTree, "stub", 38);
-  Config cfg{gateConfig("fragments", 2)};
-  IdaLogger logger(cfg);
-  ProteoformTracker tracker(cfg, logger);
-  feedGateWinner(tracker, 161, withIsoCos(FOUR_FRAGS, {order[0]}, 0.85));
-  YieldGateConfig yg;
-  yg.model = YieldModel::W;
-  yg.rank_by = YieldRank::Intensity;
-  yg.threshold = 0.5;
-  Ms3PlanGate gate = yieldGate(yg, ctx);
-  WitnessGate wg = stubWitness(model, 0.5, false);
-  gate.witness = &wg;
-  const std::vector<Ms3Target> plan = tracker.planNextScans(161, &gate);
-  ABORT_IF(plan.size() != 2)
-  TEST_EQUAL(plan[0].ion_type + std::to_string(plan[0].ion_index), order[1].first + std::to_string(order[1].second))
-  TEST_EQUAL(plan[1].ion_type + std::to_string(plan[1].ion_index), order[2].first + std::to_string(order[2].second))
-  const WitnessRecord* r3 = recordOf(wg, order[3].first, order[3].second);
-  ABORT_IF(r3 == nullptr)
-  TEST_EQUAL(r3->reason, "not_chosen")
 }
 END_SECTION
 

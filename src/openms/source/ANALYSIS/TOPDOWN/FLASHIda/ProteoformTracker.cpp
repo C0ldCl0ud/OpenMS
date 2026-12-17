@@ -37,11 +37,9 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/EventLog.h>
 
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/IdaLogger.h>
-#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3YieldModel.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/SpectralDeconvolution.h>  // getNominalMass (read-only) for the pooled nominal_mass column
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -298,66 +296,6 @@ namespace OpenMS
         return true;
       }
     };
-
-    // ADR-0069: the yield walk. @p charges are a target's admitted charges, strongest first; each is tested at its own
-    // stage-1 scores against the dispatching MS2 (gate.ms_ctx) and the ion index. Returns the charges the yield gate
-    // admits, in order: under `separate` every charge is tested (each is its own scan), otherwise the walk stops at the
-    // first admitted one, which anchors the MS3. Every refused charge writes an [MS3-YIELD] refused line. A target with
-    // no ion index is not tested: one untested line, and every charge comes back. @p anchor_e receives the predicted
-    // bond yield of the first admitted charge (0 when none, or untested) and @p tested whether the yield test ran:
-    // what rank_by yield orders a plan's candidates by.
-    inline const FragmentAnalysis::FragmentScores& scoresOf(const FragmentObservation* o) { return o->stage1_scores; }
-    inline const FragmentAnalysis::FragmentScores& scoresOf(const ChargeRecord& c) { return c.stage1_scores; }
-    inline int chargeOf(const FragmentObservation* o) { return o->frag_charge; }
-    inline int chargeOf(const ChargeRecord& c) { return c.charge; }
-    template <typename Obs>
-    std::vector<Obs> yieldWalk(const Ms3PlanGate& gate, int precursor_id, const std::string& ion_type, int ion_index,
-                               const std::vector<Obs>& charges, bool test_every_charge, double* anchor_e = nullptr,
-                               bool* tested = nullptr)
-    {
-      if (anchor_e != nullptr) *anchor_e = 0.0;
-      if (tested != nullptr) *tested = false;
-      if (gate.yield == nullptr || gate.ms_ctx == nullptr || charges.empty()) return charges;
-      const YieldGateConfig& yg = *gate.yield;
-      // ADR-0079: under model w the plan's W ranking decides (planNextScans); this walk tests nothing.
-      if (yg.model == YieldModel::W) return charges;
-      if (ion_index <= 0)
-      {
-        const YieldInputs in = yieldInputsOf(*gate.ms_ctx, scoresOf(charges.front()), ion_index);
-        logYieldVerdict("characterization", precursor_id, ion_type, ion_index, chargeOf(charges.front()), "untested", yg,
-                        in, predictBondYield(yg.coefficients, in));
-        return charges;
-      }
-      if (tested != nullptr) *tested = true;
-      std::vector<Obs> admitted;
-      for (const Obs& o : charges)
-      {
-        const YieldInputs in = yieldInputsOf(*gate.ms_ctx, scoresOf(o), ion_index);
-        const YieldPrediction pred = predictBondYield(yg.coefficients, in);
-        if (yieldAdmits(yg, pred))
-        {
-          if (admitted.empty() && anchor_e != nullptr) *anchor_e = pred.e;
-          admitted.push_back(o);
-          if (!test_every_charge) break;
-        }
-        else
-          logYieldVerdict("characterization", precursor_id, ion_type, ion_index, chargeOf(o), "refused", yg, in, pred);
-      }
-      return admitted;
-    }
-
-    /// ADR-0069 (amended), rank_by yield, for a raw-mass pool already in its own order: the tested entries first, by
-    /// predicted bond yield descending, then the untested ones (no ion index), then the refused ones, which are never
-    /// emitted. Stable, so equal yields and the untested entries keep the pool's order.
-    template <typename Entry>
-    void rankPoolByYield(std::vector<Entry>& pool)
-    {
-      auto cls = [](const Entry& e) { return e.yield_refused ? 2 : (e.yield_tested ? 0 : 1); };
-      std::stable_sort(pool.begin(), pool.end(), [&cls](const Entry& a, const Entry& b) {
-        if (cls(a) != cls(b)) return cls(a) < cls(b);
-        return cls(a) == 0 && a.yield_e > b.yield_e;
-      });
-    }
 
   } // anonymous namespace
 
@@ -926,87 +864,16 @@ namespace OpenMS
     // max_targets - |sent|; once they are used a new one is SKIPPED -- `true`, not "budget full", so the callers go on
     // to the next candidate (a re-acquisition of a sent cleavage still fits).
     CleavageRoom room(gate != nullptr ? *gate : Ms3PlanGate{});
-    // ADR-0069: the yield gate's verdict per fragment, made once (a fragment can be offered by several ambiguity lists):
-    // the charges it admits, strongest first; empty = refused. Tested after the gate's other per-charge tests and
-    // BEFORE room.admit, so a refused fragment takes no budget place and no cleavage slot.
-    const bool yield_on = gate != nullptr && gate->yield != nullptr;
-    const bool separate_charges = config_.characterization().fragment_charges == ChargeAcquisitionMode::Separate;
-    // ADR-0079: under model w the plan is decided by W, once, here: every candidate the objective's walk offers is
-    // collected in the planner's order (add_target only collects), scored, ranked by W and taken from the top (below,
-    // after the walk). The ADR-0069 yield walk does not run.
-    const bool w_on = yield_on && gate->yield->model == YieldModel::W && gate->witness != nullptr;
-    const bool yield_walk_on = yield_on && !w_on;
-    std::vector<const MappedFragment*> w_pool;   // w_on: the candidates in the planner's order
-    if (w_on)
-    {
-      // A target's bonds against the coverage model of this selection: bond j (1..k-1, between residues j and j+1 of the
-      // fragment) is covered when a mapped fragment (MS2 or MS3) witnesses it. The coverage objective's test.
-      gate->witness->bonds = [&m, L](const std::string& ion_type, int ion_index) -> WitnessBonds {
-        WitnessBonds b;
-        if (ion_index <= 0 || ion_index > L) return b;
-        const char t = ion_type.empty() ? '\0' : ion_type[0];
-        const bool prefix = (t == 'a' || t == 'b' || t == 'c');
-        const int lo = prefix ? 1 : (L - ion_index + 1);   // region frame
-        const int hi = prefix ? (ion_index - 1) : (L - 1);
-        std::set<int> witnessed;
-        for (const auto& kv : m.fragments)
-          witnessed.insert(kv.second.is_prefix ? kv.second.cover_end : (kv.second.cover_start - 1));
-        for (int r = lo; r <= hi; ++r)
-        {
-          const int j = prefix ? r : r - (L - ion_index);   // the fragment's own frame
-          (witnessed.count(r) == 0 ? b.uncovered : b.covered).push_back(j);
-        }
-        b.n_uncovered = static_cast<int>(b.uncovered.size());
-        return b;
-      };
-    }
-    struct YieldPass
-    {
-      std::vector<const FragmentObservation*> admitted;
-      double e = 0.0;   ///< the anchor's predicted bond yield
-    };
-    std::map<FragmentKey, YieldPass> yield_pass;
-    auto yieldPassOf = [&](const MappedFragment& f) -> const YieldPass& {
-      const FragmentKey key{f.ion_type, f.ion_index};
-      auto cached = yield_pass.find(key);
-      if (cached != yield_pass.end()) return cached->second;
-      YieldPass pass;
-      pass.admitted = yieldWalk(*gate, precursor_id, f.ion_type, f.ion_index, chargesOf(f), separate_charges, &pass.e);
-      return yield_pass.emplace(key, std::move(pass)).first->second;
-    };
-    // ADR-0069 (amended): the order a plan walks its candidates in, and sends its targets in. Strongest best-MS2 first;
-    // under rank_by yield then by predicted bond yield, highest first (stable, so equal yields stay strongest first),
-    // a refused fragment last. Every verdict is made before the sort, so the refusals are written in intensity order.
-    const bool rank_by_yield = yield_walk_on && gate->yield->rank_by == YieldRank::Yield;
-    auto rankCandidates = [&](std::vector<const MappedFragment*>& v) {
-      std::sort(v.begin(), v.end(), by_intensity);
-      if (!rank_by_yield) return;
-      for (const MappedFragment* f : v) yieldPassOf(*f);
-      std::stable_sort(v.begin(), v.end(), [&](const MappedFragment* a, const MappedFragment* b) {
-        const YieldPass& pa = yieldPassOf(*a);
-        const YieldPass& pb = yieldPassOf(*b);
-        if (pa.admitted.empty() != pb.admitted.empty()) return pb.admitted.empty();
-        return pa.e > pb.e;
-      });
-    };
+    // The order a plan walks its candidates in, and sends its targets in: strongest best-MS2 first (ADR-0082: the
+    // planners walk by intensity again; the MS3 send gate decides each MS3 when the drain takes it).
+    auto rankCandidates = [&](std::vector<const MappedFragment*>& v) { std::sort(v.begin(), v.end(), by_intensity); };
     // Engine build 1: why an ambiguity plan that had containers ended empty -- the containers refused by the gate's
-    // per-charge tests (charge floor, window SNR, the 2x rule), by the yield gate, or by the cleavage cap.
-    std::set<FragmentKey> containers_seen, refused_charge, refused_yield, refused_cap;
+    // per-charge tests (charge floor, window SNR, the 2x rule) or by the cleavage cap.
+    std::set<FragmentKey> containers_seen, refused_charge, refused_cap;
     auto add_target = [&](const MappedFragment* f) -> bool {
       if (f == nullptr || !f->best_ms2.has_value()) return false;
       const FragmentKey key{f->ion_type, f->ion_index};
       if (chosen.count(key)) return false;
-      if (w_on)
-      {
-        // ADR-0079: collect the whole pool in the planner's order; the W ranking below takes the places.
-        if (std::find(w_pool.begin(), w_pool.end(), f) == w_pool.end()) w_pool.push_back(f);
-        return true;
-      }
-      if (yield_walk_on && yieldPassOf(*f).admitted.empty())
-      {
-        refused_yield.insert(key);
-        return true;   // yield-refused: the next candidate takes the place
-      }
       if (gate != nullptr && !room.admit(key))
       {
         refused_cap.insert(key);
@@ -1138,104 +1005,6 @@ namespace OpenMS
         if (!add_target(f)) break;  // dedup + budget bound (false => budget full)
     }
 
-    // ADR-0079: the W decision of the plan. Every collected candidate is scored once (its commands composed, W per CE
-    // variant, the target's largest W); ranked by W (rank_by yield; ties keep the planner's order) or kept in the
-    // planner's order (rank_by intensity); then, as the package's rank_plan.choose: a target with no computable W is
-    // failed, one with no uncovered bond no_uncovered_bond, one below the threshold below_threshold; the others take the
-    // places in rank order -- the cleavage cap consulted only while a place is free (capped: no place) -- and once
-    // max_targets are taken the rest are not_chosen. Under apply false (shadow) the decision is logged and the plan is
-    // the planner's own: its order, the cap, the budget.
-    std::map<FragmentKey, double> w_of_target;
-    if (w_on)
-    {
-      WitnessGate& wg = *gate->witness;
-      std::vector<size_t> first_rec(w_pool.size());
-      for (size_t i = 0; i < w_pool.size(); ++i)
-      {
-        const MappedFragment& f = *w_pool[i];
-        const FragmentObservation* o = chargesOf(f).front();   // the anchor: a fragment in a pool has an admitted charge
-        WitnessCandidate c;
-        c.ion_type = f.ion_type;
-        c.ion_index = f.ion_index;
-        c.charge = o->frag_charge;
-        c.frag_mz = o->frag_mz;
-        c.iso_width = o->iso_width;
-        c.stage1_scores = o->stage1_scores;
-        c.stage0_params = o->params;
-        first_rec[i] = wg.scoreTarget(c, static_cast<int>(i) + 1);
-      }
-      auto endRec = [&](size_t i) { return i + 1 < first_rec.size() ? first_rec[i + 1] : wg.records.size(); };
-      auto targetW = [&](size_t i) { return wg.records[first_rec[i]].target_w; };
-      std::vector<size_t> order(w_pool.size());
-      for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-      // Ranked: the targets with a W and an uncovered bond, by W (rank_by yield) or in the planner's order; the others after.
-      auto ranked = [&](size_t i) { return !std::isnan(targetW(i)) && wg.records[first_rec[i]].bonds.n_uncovered >= 1; };
-      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        if (ranked(a) != ranked(b)) return ranked(a);
-        return wg.rank_by_w && ranked(a) && targetW(a) > targetW(b);
-      });
-      CleavageRoom decision_room = room;   // the decision's own cap: in shadow mode the plan below uses `room`
-      std::vector<size_t> gated;
-      int rank = 0;
-      for (const size_t i : order)
-      {
-        const MappedFragment& f = *w_pool[i];
-        const FragmentKey key{f.ion_type, f.ion_index};
-        const double tw = targetW(i);
-        const int n_unc = wg.records[first_rec[i]].bonds.n_uncovered;
-        w_of_target[key] = std::isnan(tw) ? -1.0 : tw;
-        std::string reason;
-        int room_before = -1;
-        if (n_unc < 1) reason = "no_uncovered_bond";   // the package's order (rank_plan.choose): bonds, then inputs
-        else if (std::isnan(tw)) reason = "failed";
-        else if (!witnessAdmits(tw, wg.threshold)) reason = "below_threshold";
-        else if (static_cast<int>(gated.size()) >= budget) reason = "not_chosen";
-        else
-        {
-          room_before = decision_room.room;
-          if (decision_room.admit(key))
-          {
-            reason = "sent";
-            gated.push_back(i);
-          }
-          else
-            reason = "capped";
-        }
-        const int in_sent = (gate->snapshot != nullptr && gate->snapshot->sent.count(key) > 0) ? 1 : 0;
-        const int w_rank = (std::isnan(tw) || n_unc < 1) ? 0 : ++rank;   // ranked: the targets with a W and an uncovered bond
-        for (size_t k = first_rec[i]; k < endRec(i); ++k)
-        {
-          WitnessRecord& r = wg.records[k];
-          r.reason = reason;
-          r.decision = reason == "sent" ? "send" : "discard";
-          r.room_before = room_before;
-          r.in_sent = in_sent;
-          r.w_rank = w_rank;
-        }
-      }
-      if (wg.apply)
-      {
-        for (const size_t i : gated)
-        {
-          targets.push_back(w_pool[i]);
-          chosen.insert(FragmentKey{w_pool[i]->ion_type, w_pool[i]->ion_index});
-        }
-      }
-      else
-      {
-        for (const MappedFragment* f : w_pool)
-        {
-          if (static_cast<int>(targets.size()) >= budget) break;
-          const FragmentKey key{f->ion_type, f->ion_index};
-          if (!room.admit(key)) continue;
-          chosen.insert(key);
-          targets.push_back(f);
-        }
-      }
-      wg.eval_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wg.ctx.eval_start).count();
-      if (targets.empty() && !w_pool.empty()) return no_plan("w_gate_refused_every_candidate");
-    }
-
     if (targets.empty())
     {
       if (obj == CharacterizationObjective::Coverage) return no_plan("no_fragment_adds_coverage");
@@ -1247,15 +1016,12 @@ namespace OpenMS
       if (containers_seen.empty()) return no_plan("no_containing_fragment");
       const std::string refused = "containers_refused containers=" + std::to_string(containers_seen.size())
                                   + " refused_charge=" + std::to_string(refused_charge.size())
-                                  + " refused_yield=" + std::to_string(refused_yield.size())
                                   + " refused_cap=" + std::to_string(refused_cap.size());
       return no_plan(refused.c_str());
     }
 
-    // The plan's ranking within the chosen set (the executor dispatches in this order): strongest best-MS2 first, or
-    // highest predicted bond yield first under rank_by yield. ADR-0079: under model w the plan is sent in the order the
-    // W decision took it (by W), or, in shadow mode, in the planner's order -- the order a plan without the gate has.
-    if (!w_on) rankCandidates(targets);
+    // The plan's ranking within the chosen set (the executor dispatches in this order): strongest best-MS2 first.
+    rankCandidates(targets);
     // ADR-0073: the same targets, sent in turns between groups. The emit loop below sends `targets` in this order and
     // keeps a fragment's charges together, so under separate a fragment takes one turn.
     if (config_.characterization().send_order == Ms3SendOrder::Interleaved)
@@ -1284,11 +1050,7 @@ namespace OpenMS
       // only; ungoverned, the anchor is best_ms2 and the candidates are every charge the fragment was seen at.
       const std::vector<const FragmentObservation*>* gated = (gate != nullptr) ? &chargesOf(*f) : nullptr;
       if (gated != nullptr && gated->empty()) continue;   // unreachable: such a fragment never enters a pool
-      // ADR-0069: with the yield gate on, the anchor is the first charge it admitted, and separate acquires only the
-      // charges it admitted; multiplexed notches still come from `gated` and are not yield-tested.
-      const std::vector<const FragmentObservation*>* acquire = yield_walk_on ? &yieldPassOf(*f).admitted : gated;
-      if (acquire != nullptr && acquire->empty()) continue;   // unreachable: add_target refused it
-      const FragmentObservation* anchor = (acquire != nullptr) ? acquire->front() : &(*f->best_ms2);
+      const FragmentObservation* anchor = (gated != nullptr) ? gated->front() : &(*f->best_ms2);
 
       // The acquisition charge set, chosen ONCE for both on-modes: anchor (best_ms2, i.e. the most
       // intense charge) plus the SNR-positive rest, most intense first, capped at a 10-plex.
@@ -1327,9 +1089,9 @@ namespace OpenMS
       {
         for (const NotchCandidate& n : extra_charges)
         {
-          if (acquire != nullptr)
+          if (gated != nullptr)
           {
-            for (const FragmentObservation* o : *acquire)
+            for (const FragmentObservation* o : *gated)
               if (o->frag_charge == n.charge) { obs_list.push_back(o); break; }
             continue;
           }
@@ -1362,13 +1124,6 @@ namespace OpenMS
         t.stage0_params = o->params;
         t.stage1_scores = o->stage1_scores;
         t.notches = frag_notches;  // empty unless fragment_charges == Multiplexed
-        if (w_on)
-        {
-          // ADR-0079: the target's W (its largest over the CE variants) -- the value that sent it, or in shadow mode the
-          // value the gate computed for it.
-          const auto w = w_of_target.find(FragmentKey{f->ion_type, f->ion_index});
-          if (w != w_of_target.end()) t.witness_w = w->second;
-        }
         out.push_back(std::move(t));
       }
       // One fragment consumed, however many targets it produced.
@@ -1562,10 +1317,6 @@ namespace OpenMS
       int nominal = 0;
       std::vector<ChargeRecord> charges;   ///< governed: the admitted charges, strongest first
       Ms3Cleavage cleavage;                ///< governed: what the mass acquires
-      std::vector<ChargeRecord> yield_admitted;   ///< rank_by yield: the charges the yield gate admits
-      double yield_e = 0.0;                       ///< rank_by yield: the anchor's predicted bond yield
-      bool yield_tested = false;                  ///< rank_by yield: the mass has an ion index, so the test ran
-      bool yield_refused = false;                 ///< rank_by yield: every charge refused
     };
     std::vector<PoolEntry> pool;
     pool.reserve(m.winner_peaks.size());
@@ -1599,22 +1350,6 @@ namespace OpenMS
                      [](const PoolEntry& a, const PoolEntry& b) {
                        return a.peak->intensity > b.peak->intensity;
                      });
-    // ADR-0069 (amended): under rank_by yield every mass gets its verdict here, before the walk, and the pool is
-    // re-ranked: tested masses by predicted bond yield, then the untested ones (no ion index) in intensity order.
-    const bool rank_by_yield = gate != nullptr && gate->yield != nullptr && gate->yield->rank_by == YieldRank::Yield;
-    // ADR-0079: model w is refused at load under exhaustive (its raw masses cannot fill W's inputs).
-    if (rank_by_yield)
-    {
-      const bool separate = config_.characterization().fragment_charges == ChargeAcquisitionMode::Separate;
-      for (PoolEntry& e : pool)
-      {
-        const std::pair<std::string, int> label = labelFor(*e.peak);
-        e.yield_admitted = yieldWalk(*gate, precursor_id, label.first, label.second, e.charges, separate, &e.yield_e,
-                                     &e.yield_tested);
-        e.yield_refused = e.yield_admitted.empty();
-      }
-      rankPoolByYield(pool);
-    }
 
     // --- 3) Emit, budget-bounded -------------------------------------------------------------------
     // THE BUDGET COUNTS SPECIES, not emitted targets, exactly as it counts fragments on the mapped
@@ -1629,28 +1364,13 @@ namespace OpenMS
       if (species_selected >= budget) break;
       const PeakRecord& pr = *e.peak;
       const std::pair<std::string, int> label = labelFor(pr);
-      // ADR-0069: yield-refused -- before the cap, so it takes no slot; not emitted, not stamped. A mass that matches no
-      // ion (label index 0) is admitted untested.
-      std::vector<ChargeRecord> yield_admitted;
-      const bool separate = config_.characterization().fragment_charges == ChargeAcquisitionMode::Separate;
-      if (rank_by_yield)
-      {
-        if (e.yield_refused) continue;
-        yield_admitted = e.yield_admitted;
-      }
-      else if (gate != nullptr && gate->yield != nullptr)
-      {
-        yield_admitted = yieldWalk(*gate, precursor_id, label.first, label.second, e.charges, separate);
-        if (yield_admitted.empty()) continue;
-      }
       // Capped (ADR-0066): a new cleavage with no room left is skipped -- not emitted, not stamped.
       if (gate != nullptr && !room.admit(e.cleavage))
       {
         continue;
       }
 
-      emitRawMassTarget_(m, pr, label.first, label.second, "exhaustive", out, gate != nullptr ? &e.charges : nullptr,
-                         (gate != nullptr && gate->yield != nullptr) ? &yield_admitted : nullptr);
+      emitRawMassTarget_(m, pr, label.first, label.second, "exhaustive", out, gate != nullptr ? &e.charges : nullptr);
 
       // Stamped only now: after every filter, and after the mass has actually become a target. The set
       // is monotone and dispatched-but-never-returned counts as done, so a stamp made any earlier is a
@@ -1672,8 +1392,7 @@ namespace OpenMS
 
   void ProteoformTracker::emitRawMassTarget_(const ProteoformModel& m, const PeakRecord& pr, const std::string& ion_type,
                                              int ion_index, const char* mode_name, std::vector<Ms3Target>& out,
-                                             const std::vector<ChargeRecord>* charges,
-                                             const std::vector<ChargeRecord>* acquire) const
+                                             const std::vector<ChargeRecord>* charges) const
   {
     const ChargeAcquisitionMode charge_mode = config_.characterization().fragment_charges;
     const double snr_threshold = config_.targeting().snr_threshold;
@@ -1682,9 +1401,7 @@ namespace OpenMS
     // come from these only. Otherwise the representative charge anchors and the whole envelope is the candidate set.
     const bool gated = (charges != nullptr && !charges->empty());
     const std::vector<ChargeRecord>& envelope = gated ? *charges : pr.by_charge;
-    // ADR-0069: the yield gate's admitted charges anchor and are what separate acquires; the notches stay `envelope`.
-    const std::vector<ChargeRecord>* anchors = (acquire != nullptr && !acquire->empty()) ? acquire : (gated ? charges : nullptr);
-    const int anchor_charge = (anchors != nullptr) ? anchors->front().charge : pr.charge;
+    const int anchor_charge = gated ? charges->front().charge : pr.charge;
 
     // The acquisition charge set, chosen ONCE for both on-modes from the peak's own envelope: anchor
     // plus the SNR-positive rest, most intense first, capped at a 10-plex. One selectNotches call for
@@ -1725,16 +1442,15 @@ namespace OpenMS
       out.push_back(std::move(t));
     };
 
-    if (anchors != nullptr)
-      emitTarget(anchors->front().mz, anchors->front().charge, anchors->front().iso_width, anchors->front().stage1_scores);
+    if (gated)
+      emitTarget(charges->front().mz, charges->front().charge, charges->front().iso_width, charges->front().stage1_scores);
     else
       emitTarget(pr.mz, pr.charge, pr.iso_width, pr.stage1_scores);
     if (charge_mode == ChargeAcquisitionMode::Separate)
     {
-      const std::vector<ChargeRecord>& members = (acquire != nullptr && !acquire->empty()) ? *acquire : envelope;
       for (const NotchCandidate& n : extra_charges)
       {
-        for (const ChargeRecord& cr : members)
+        for (const ChargeRecord& cr : envelope)
           if (cr.charge == n.charge) { emitTarget(cr.mz, cr.charge, cr.iso_width, cr.stage1_scores); break; }
       }
     }
@@ -1783,10 +1499,6 @@ namespace OpenMS
       int nominal = 0;
       std::vector<ChargeRecord> charges;   ///< governed: the admitted charges, strongest first
       Ms3Cleavage cleavage;                ///< governed: what the mass acquires (the best path's ion, else 'u')
-      std::vector<ChargeRecord> yield_admitted;   ///< rank_by yield: the charges the yield gate admits
-      double yield_e = 0.0;                       ///< rank_by yield: the anchor's predicted bond yield
-      bool yield_tested = false;                  ///< rank_by yield: the record has a winner-path ion, so the test ran
-      bool yield_refused = false;                 ///< rank_by yield: every charge refused
     };
     std::vector<PoolEntry> pool;
     for (DiscriminatingRecord& rec : st.records)
@@ -1809,22 +1521,6 @@ namespace OpenMS
       pool.push_back(std::move(entry));
     }
     if (pool.empty()) return dead_end("pool_exhausted");
-    // ADR-0069 (amended): under rank_by yield every record gets its verdict here, at the winner path's ion, and the
-    // pool is re-ranked: tested records by predicted bond yield, then the untested ones in the records' order.
-    const bool rank_by_yield = gate != nullptr && gate->yield != nullptr && gate->yield->rank_by == YieldRank::Yield;
-    // ADR-0079: model w is refused at load under discriminating (its raw masses cannot fill W's inputs).
-    if (rank_by_yield)
-    {
-      const bool separate = config_.characterization().fragment_charges == ChargeAcquisitionMode::Separate;
-      for (PoolEntry& e : pool)
-      {
-        const std::optional<Refine::Path::Ion>& yion = e.rec->target.ion_a;
-        e.yield_admitted = yieldWalk(*gate, precursor_id, yion ? std::string(1, yion->type) : std::string(kUnassignedIonType),
-                                     yion ? yion->index : 0, e.charges, separate, &e.yield_e, &e.yield_tested);
-        e.yield_refused = e.yield_admitted.empty();
-      }
-      rankPoolByYield(pool);
-    }
 
     // --- 2) Emit, budget-bounded, in the records' order (intensity-desc, Refine::discriminating) --------------------
     // The budget counts SPECIES, as in planExhaustive_ (ADR-0016).
@@ -1840,22 +1536,6 @@ namespace OpenMS
       if (m.dispatched_nominal_masses.count(e.nominal) > 0) continue; // a second record of a species stamped above
       DiscriminatingRecord& rec = *e.rec;
       const PeakRecord& pr = m.winner_peaks[rec.peak_index];
-      // ADR-0069: yield-refused -- before the cap, so it takes no slot; not dispatched, not stamped. Tested at the winner
-      // path's ion; a mass only the second path explains has no ion index and is admitted untested.
-      std::vector<ChargeRecord> yield_admitted;
-      const bool separate = config_.characterization().fragment_charges == ChargeAcquisitionMode::Separate;
-      if (rank_by_yield)
-      {
-        if (e.yield_refused) continue;
-        yield_admitted = e.yield_admitted;
-      }
-      else if (gate != nullptr && gate->yield != nullptr)
-      {
-        const std::optional<Refine::Path::Ion>& yion = rec.target.ion_a;
-        yield_admitted = yieldWalk(*gate, precursor_id, yion ? std::string(1, yion->type) : std::string(kUnassignedIonType),
-                                   yion ? yion->index : 0, e.charges, separate);
-        if (yield_admitted.empty()) continue;
-      }
       // Capped (ADR-0066): a new cleavage with no room left is skipped -- not dispatched, not stamped.
       if (gate != nullptr && !room.admit(e.cleavage))
       {
@@ -1869,8 +1549,7 @@ namespace OpenMS
       const std::string ion_type = ion ? std::string(1, ion->type) : std::string(kUnassignedIonType);
       const int ion_index = ion ? ion->index : 0;
 
-      emitRawMassTarget_(m, pr, ion_type, ion_index, "discriminating", out, gate != nullptr ? &e.charges : nullptr,
-                         (gate != nullptr && gate->yield != nullptr) ? &yield_admitted : nullptr);
+      emitRawMassTarget_(m, pr, ion_type, ion_index, "discriminating", out, gate != nullptr ? &e.charges : nullptr);
 
       rec.dispatched = true;
       m.dispatched_nominal_masses.insert(e.nominal);

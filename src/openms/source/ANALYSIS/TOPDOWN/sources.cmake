@@ -29,9 +29,9 @@ set(sources_list
         FLASHIda/MassOffset.cpp
         FLASHIda/MS3FragmentMatcher.cpp
         FLASHIda/Ms1Buffer.cpp
+        FLASHIda/Ms3SendGate.cpp
         FLASHIda/Ms3WitnessGate.cpp
         FLASHIda/Ms3WitnessModel.cpp
-        FLASHIda/Ms3YieldModel.cpp
         FLASHIda/PrecursorBoard.cpp
         FLASHIda/PrecursorSelection.cpp
         FLASHIda/ProteoformTracker.cpp

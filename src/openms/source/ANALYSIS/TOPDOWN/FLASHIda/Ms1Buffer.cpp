@@ -130,15 +130,15 @@ namespace OpenMS
     while (!surveys_.empty() && surveys_.front().resolve_ts + kHorizonMs < newest) surveys_.pop_front();
   }
 
-  Ms1Buffer::Selection Ms1Buffer::select(const std::string& parent_survey_id, uint64_t t) const
+  Ms1Buffer::KindRef Ms1Buffer::kindAt(const std::string& parent_survey_id, uint64_t t) const
   {
-    Selection sel;
-    const SurveyKind* ref = nullptr;
+    KindRef ref;
     auto it = kind_by_id_.find(parent_survey_id);
     if (!parent_survey_id.empty() && it != kind_by_id_.end())
     {
-      ref = &it->second;
-      sel.kind_from = "parent survey";
+      ref.found = true;
+      ref.kind = it->second;
+      ref.kind_from = "parent survey";
     }
     else
     {
@@ -146,27 +146,42 @@ namespace OpenMS
       {
         if (r->resolve_ts <= t)
         {
-          ref = &r->kind;
-          sel.kind_from = "last survey";
+          ref.found = true;
+          ref.kind = r->kind;
+          ref.kind_from = "last survey";
           break;
         }
       }
     }
-    if (ref == nullptr) return sel;   // no survey resolved by t: an empty selection, the range (500, 1800)
-    if (!ref->first_mass.empty() && !ref->last_mass.empty())
+    if (ref.found && !ref.kind.first_mass.empty() && !ref.kind.last_mass.empty())
     {
-      sel.lo = std::stod(ref->first_mass);
-      sel.hi = std::stod(ref->last_mass);
+      ref.lo = std::stod(ref.kind.first_mass);
+      ref.hi = std::stod(ref.kind.last_mass);
     }
+    return ref;
+  }
+
+  Ms1Buffer::Selection Ms1Buffer::selectKind(const KindRef& ref, uint64_t t) const
+  {
+    Selection sel;
+    sel.kind_from = ref.kind_from;
+    sel.lo = ref.lo;
+    sel.hi = ref.hi;
+    if (!ref.found) return sel;   // no survey resolved by the plan: an empty selection, the range (500, 1800)
     for (const BufferedSurvey& s : surveys_)
     {
       if (s.resolve_ts > t) break;
       if (s.resolve_ts + kHorizonMs < t) continue;
-      if (s.kind != *ref) continue;
+      if (s.kind != ref.kind) continue;
       sel.surveys.push_back(&s);
       sel.centroids += s.centroid_count;
     }
     return sel;
+  }
+
+  Ms1Buffer::Selection Ms1Buffer::select(const std::string& parent_survey_id, uint64_t t) const
+  {
+    return selectKind(kindAt(parent_survey_id, t), t);
   }
 
   double adjustedPrecursorValue(const BufferedSurvey& s, double mass, double lo, double hi)

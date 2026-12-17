@@ -49,12 +49,14 @@ namespace OpenMS
   };
 
   /**
-    @brief The MS1 buffer of the W gate (ADR-0079; package 17, SPEC 3): every MS1 the engine resolved in the last 180 s.
+    @brief The MS1 buffer of the MS3 send gate (ADR-0082, as ADR-0079 built it; package 17, SPEC 3): every MS1 the engine
+    resolved in the last 180 s.
 
-    The only state the gate adds. Filled under analysis_mutex_ when an MS1 row is written, read under it when an MS3 is
-    planned. A plan at time t selects the surveys with resolve_ts in [t - 180000, t] (both ends included) whose kind is
-    the kind of the survey the parent MS2 was picked from, or, when that survey is unknown, of the last survey resolved
-    at or before t.
+    Owned by the send gate (Ms3SendGate.h), under its leaf mutex: filled when an MS1 row is written, read when an MS3 is
+    planned (its survey kind) and when it is sent (the peak features). The kind is fixed at planning: the kind of the
+    survey the parent MS2 was picked from, or, when that survey is unknown, of the last survey resolved at or before the
+    plan time (kindAt). At send time t the surveys of that kind with resolve_ts in [t - 180000, t] (both ends included)
+    are selected (selectKind).
   */
   class OPENMS_DLLAPI Ms1Buffer
   {
@@ -72,7 +74,21 @@ namespace OpenMS
       uint64_t centroids = 0;                        ///< buffer_centroids: the full-scan centroid counts, summed
     };
 
-    /// The surveys a plan at @p t uses; @p parent_survey_id is the tracking id the parent MS2 was picked from.
+    /// The survey kind an MS3 planned at @p t reads: the kind of @p parent_survey_id (the survey its parent MS2 was picked
+    /// from) when it is known, else of the last survey resolved at or before @p t, else none.
+    struct KindRef
+    {
+      bool found = false;
+      SurveyKind kind;
+      std::string kind_from = "none";               ///< "parent survey" | "last survey" | "none"
+      double lo = 500.0, hi = 1800.0;               ///< the kind's scan range; (500, 1800) when it has none
+    };
+    KindRef kindAt(const std::string& parent_survey_id, uint64_t t) const;
+
+    /// The surveys of @p ref's kind with resolve_ts in [t - 180000, t]; empty when @p ref was not found.
+    Selection selectKind(const KindRef& ref, uint64_t t) const;
+
+    /// selectKind(kindAt(@p parent_survey_id, @p t), @p t): the kind and the window at one time.
     Selection select(const std::string& parent_survey_id, uint64_t t) const;
 
     size_t size() const { return surveys_.size(); }

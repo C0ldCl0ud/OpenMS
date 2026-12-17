@@ -35,7 +35,7 @@ namespace OpenMS
   double asLoggedSig6(double v)
   {
     if (std::isnan(v)) return v;
-    return parseLogged(formatSig6(v));   // ADR-0079: the logger's own formatter (LogFormat.h), never a second copy
+    return parseLogged(formatSig6(v));   // the logger's own formatter (LogFormat.h), never a second copy
   }
 
   double asLoggedFixed4(double v)
@@ -115,96 +115,45 @@ namespace OpenMS
     return best;
   }
 
-  size_t WitnessGate::scoreTarget(const WitnessCandidate& c, int planner_rank)
+  std::array<double, kW8RawCount> witnessPlanRaw(const ScanCommand& cmd, const std::string& ms3_proteoform,
+                                                  const WitnessPlanContext& ctx)
   {
-    ++candidates;
-    const size_t first = records.size();
-    const std::vector<std::pair<ScanCommand, std::string>> cmds = compose ? compose(c) : std::vector<std::pair<ScanCommand, std::string>>{};
-    const WitnessBonds b = bonds ? bonds(c.ion_type, c.ion_index) : WitnessBonds{};
-    const char t = c.ion_type.empty() ? '\0' : static_cast<char>(std::tolower(static_cast<unsigned char>(c.ion_type[0])));
-    const double frag_n = (t == 'a' || t == 'b' || t == 'c') ? 1.0 : ((t == 'x' || t == 'y' || t == 'z') ? 0.0 : kNaN);
-
-    auto blank = [&](int variant) {
-      WitnessRecord r;
-      r.candidate = candidates;
-      r.variant = variant;
-      r.planner_rank = planner_rank;
-      r.ion_type = c.ion_type;
-      r.ion_index = c.ion_index;
-      r.bonds = b;
-      r.raw.fill(kNaN);
-      r.x.fill(std::numeric_limits<float>::quiet_NaN());
-      return r;
-    };
-    if (cmds.empty())
-    {
-      WitnessRecord r = blank(0);
-      r.failed_input = "command";
-      records.push_back(std::move(r));
-    }
-    for (size_t v = 0; v < cmds.size(); ++v)
-    {
-      WitnessRecord r = blank(static_cast<int>(v));
-      r.cmd = cmds[v].first;
-      r.ms3_proteoform = cmds[v].second;
-      const ScanCommandCells cells = scanCommandCells(r.cmd);
-      auto& raw = r.raw;
-      // The candidate's own cells, as its scan_commands.tsv row would print them (inputs_from_log_v17.row_inputs).
-      raw[kW17FragN] = frag_n;
-      raw[kW17ZMs2] = loggedStage(cells.charge, 0);
-      raw[kW17ZMs3] = loggedStage(cells.charge, -1);
-      raw[kW17Ce1] = loggedStage(cells.collision_energy, 0);
-      raw[kW17Cid3] = loggedStage(cells.collision_energy, -1);
-      raw[kW17Intensity] = loggedStage(cells.precursor_intensity, -1);
-      raw[kW17L] = r.ms3_proteoform.empty() ? kNaN : static_cast<double>(proformaResidueCount(r.ms3_proteoform));
-      raw[kW17IsoCos] = loggedStage(cells.iso_cos, -1);
-      raw[kW17Qscore] = loggedStage(cells.qscore, -1);
-      raw[kW17Snr] = loggedStage(cells.snr, -1);
-      raw[kW17HasShift] = r.ms3_proteoform.empty() ? kNaN : (proformaHasShift(r.ms3_proteoform) ? 1.0 : 0.0);
-      raw[kW17MassMs2] = loggedStage(cells.mono_mass, 0);
-      raw[kW17MassMs3] = loggedStage(cells.mono_mass, -1);
-      raw[kW17PrecIntensity] = loggedStage(cells.precursor_intensity, 0);
-      raw[kW17PrecQscore] = loggedStage(cells.qscore, 0);
-      raw[kW17PrecIsoCos] = loggedStage(cells.iso_cos, 0);
-      raw[kW17PrecSnr] = loggedStage(cells.snr, 0);
-      raw[kW17ChargeSnr] = loggedStage(cells.charge_snr, -1);
-      raw[kW17ChargeCos] = loggedStage(cells.charge_cos, -1);
-      raw[kW17ChargeScore] = loggedStage(cells.charge_score, -1);
-      raw[kW17PpmError] = loggedStage(cells.ppm_error, -1);
-      // The parent's rows and the last MS1.
-      raw[kW17IdScore] = ctx.parent.id_score;
-      raw[kW17Ms1Plan] = ctx.x_ms1_plan;
-      raw[kW17Ms2MassCount] = ctx.parent.mass_count;
-      raw[kW17Ms2TicCoverage] = ctx.parent.tic_coverage;
-      raw[kW17Ms2PrecursorShare] = ctx.parent.precursor_share;
-      raw[kW17Ms2FragmentCount] = ctx.parent.fragment_count;
-      raw[kW17Ms2TagCount] = ctx.parent.tag_count;
-      raw[kW17Ms2Ions] = ctx.parent.ms2_ions;
-
-      for (int i = 0; i < kW17RawCount && r.failed_input.empty(); ++i)
-        if (std::isnan(raw[static_cast<size_t>(i)])) r.failed_input = w17RawName(i);
-      r.x = w17ModelInputs(raw, ctx.pk3);
-      if (r.failed_input.empty())
-      {
-        if (model == nullptr)
-          r.failed_input = "model";
-        else
-        {
-          r.w = model->w(r.x);
-          if (!std::isfinite(r.w)) r.failed_input = "w";
-        }
-      }
-      records.push_back(std::move(r));
-    }
-    // One verdict per target: its largest W; none when any of its commands failed (SPEC 8).
-    bool failed = false;
-    double tw = -1.0;
-    for (size_t i = first; i < records.size(); ++i)
-    {
-      if (!records[i].failed_input.empty()) failed = true;
-      else tw = std::max(tw, records[i].w);
-    }
-    for (size_t i = first; i < records.size(); ++i) records[i].target_w = failed ? kNaN : tw;
-    return first;
+    std::array<double, kW8RawCount> raw;
+    raw.fill(kNaN);
+    const std::pair<std::string, int> ion = ms3IonOf(cmd);
+    const char t = ion.first.empty() ? '\0' : static_cast<char>(std::tolower(static_cast<unsigned char>(ion.first[0])));
+    const ScanCommandCells cells = scanCommandCells(cmd);
+    // The command's own cells, as its scan_commands.tsv row prints them (inputs_from_log_v17.row_inputs).
+    raw[kW8FragN] = (t == 'a' || t == 'b' || t == 'c') ? 1.0 : ((t == 'x' || t == 'y' || t == 'z') ? 0.0 : kNaN);
+    raw[kW8ZMs2] = loggedStage(cells.charge, 0);
+    raw[kW8ZMs3] = loggedStage(cells.charge, -1);
+    raw[kW8Ce1] = loggedStage(cells.collision_energy, 0);
+    raw[kW8Cid3] = loggedStage(cells.collision_energy, -1);
+    raw[kW8Intensity] = loggedStage(cells.precursor_intensity, -1);
+    raw[kW8L] = ms3_proteoform.empty() ? kNaN : static_cast<double>(proformaResidueCount(ms3_proteoform));
+    raw[kW8IsoCos] = loggedStage(cells.iso_cos, -1);
+    raw[kW8Qscore] = loggedStage(cells.qscore, -1);
+    raw[kW8Snr] = loggedStage(cells.snr, -1);
+    raw[kW8HasShift] = ms3_proteoform.empty() ? kNaN : (proformaHasShift(ms3_proteoform) ? 1.0 : 0.0);
+    raw[kW8MassMs2] = loggedStage(cells.mono_mass, 0);
+    raw[kW8MassMs3] = loggedStage(cells.mono_mass, -1);
+    raw[kW8PrecIntensity] = loggedStage(cells.precursor_intensity, 0);
+    raw[kW8PrecQscore] = loggedStage(cells.qscore, 0);
+    raw[kW8PrecIsoCos] = loggedStage(cells.iso_cos, 0);
+    raw[kW8PrecSnr] = loggedStage(cells.snr, 0);
+    raw[kW8ChargeSnr] = loggedStage(cells.charge_snr, -1);
+    raw[kW8ChargeCos] = loggedStage(cells.charge_cos, -1);
+    raw[kW8ChargeScore] = loggedStage(cells.charge_score, -1);
+    raw[kW8PpmError] = loggedStage(cells.ppm_error, -1);
+    // The parent's rows and the last MS1.
+    raw[kW8IdScore] = ctx.parent.id_score;
+    raw[kW8Ms1Plan] = ctx.x_ms1_plan;
+    raw[kW8Ms2MassCount] = ctx.parent.mass_count;
+    raw[kW8Ms2TicCoverage] = ctx.parent.tic_coverage;
+    raw[kW8Ms2PrecursorShare] = ctx.parent.precursor_share;
+    raw[kW8Ms2FragmentCount] = ctx.parent.fragment_count;
+    raw[kW8Ms2TagCount] = ctx.parent.tag_count;
+    raw[kW8Ms2Ions] = ctx.parent.ms2_ions;
+    return raw;
   }
 } // namespace OpenMS

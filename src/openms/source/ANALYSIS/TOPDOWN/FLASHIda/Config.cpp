@@ -75,81 +75,47 @@ namespace
         ". Keys are case-sensitive snake_case; see FlashIDA/test-data/config_schema_reference.json.");
   }
 
-  // ADR-0069: one MS3 yield gate block (identification.characterization.yield_gate, quantification.ms3_yield_gate).
-  // Every key is optional and null-tolerant (ToCppJson emits nulls); a present one must be a finite number, and the
-  // threshold above 0. Absent keys keep YieldGateConfig's defaults: threshold 1, the core-5 coefficients.
+  // ADR-0082: identification.characterization.yield_gate, the MS3 send gate. `thresholds` is required (1-10 values in
+  // [0, 1)); `live_calibration` is a boolean (absent or null = true; the C# side writes it). The keys of the gates it
+  // replaces (ADR-0069's bond yield, ADR-0079's planning-time W) are refused with a migration message.
   OpenMS::YieldGateConfig parseYieldGate(const nlohmann::json& j, const std::string& path)
   {
     if (!j.is_object())
-      throw std::invalid_argument("Config: " + path + " must be an object; got " + j.dump() + " (ADR-0069).");
+      throw std::invalid_argument("Config: " + path + " must be an object; got " + j.dump() + " (ADR-0082).");
+    for (const char* old_key : {"model", "threshold", "intercept", "fragment_intensity", "precursor_intensity",
+                                "precursor_charge", "mass_ratio", "fragment_iso_cos", "rank_by", "apply"})
+    {
+      if (j.contains(old_key) && !j[old_key].is_null())
+        throw std::invalid_argument("Config: " + path + "." + old_key + " is removed (ADR-0082): the gate has one model "
+                                    "(W8), decides every MS3 when it is sent and is always applied. Write "
+                                    "\"thresholds\": [t0, t1, ...] (the i-th MS3 a proteoform sends needs W >= t[i]; "
+                                    "coverage [0.0, 0.4, 0.4], ambiguity [0.0, 0.7]) and drop the old keys.");
+    }
     rejectUnknownKeys(j,
-        {"model", "threshold", "intercept", "fragment_intensity", "precursor_intensity", "precursor_charge", "mass_ratio",
-         "fragment_iso_cos", "rank_by", "apply"},
+        {"thresholds", "live_calibration", "model", "threshold", "intercept", "fragment_intensity", "precursor_intensity",
+         "precursor_charge", "mass_ratio", "fragment_iso_cos", "rank_by", "apply"},
         path);
     OpenMS::YieldGateConfig g;
-    // ADR-0076: model -- absent or null = bond_yield (ADR-0069 unchanged). Case-sensitive, never defaulted from an
-    // unknown value, as rank_by.
-    if (j.contains("model") && !j["model"].is_null())
+    if (!j.contains("thresholds") || j["thresholds"].is_null())
+      throw std::invalid_argument("Config: " + path + ".thresholds is required: 1-10 witness probabilities in [0, 1), "
+                                  "the i-th for the i-th MS3 a proteoform sends (ADR-0082).");
+    const auto& t = j["thresholds"];
+    if (!t.is_array() || t.empty() || t.size() > 10)
+      throw std::invalid_argument("Config: " + path + ".thresholds must be an array of 1-10 numbers; got " + t.dump()
+                                  + " (ADR-0082).");
+    for (const auto& v : t)
     {
-      const std::string m = j["model"].is_string() ? j["model"].get<std::string>() : j["model"].dump();
-      if (j["model"].is_string() && m == "bond_yield") g.model = OpenMS::YieldModel::BondYield;
-      else if (j["model"].is_string() && m == "w") g.model = OpenMS::YieldModel::W;
-      else
-        throw std::invalid_argument("Config: " + path + ".model must be \"bond_yield\" or \"w\"; got " + m
-                                    + " (values are case-sensitive; ADR-0076).");
+      if (!v.is_number() || !std::isfinite(v.get<double>()) || v.get<double>() < 0.0 || v.get<double>() >= 1.0)
+        throw std::invalid_argument("Config: " + path + ".thresholds values must be numbers in [0, 1); got " + t.dump()
+                                    + " (ADR-0082).");
+      g.thresholds.push_back(v.get<double>());
     }
-    auto read = [&](const char* key, double& into) {
-      if (!j.contains(key) || j[key].is_null()) return;
-      if (!j[key].is_number() || !std::isfinite(j[key].get<double>()))
-        throw std::invalid_argument("Config: " + path + "." + key + " must be a finite number; got " + j[key].dump()
-                                    + " (ADR-0069).");
-      into = j[key].get<double>();
-    };
-    read("threshold", g.threshold);
-    read("intercept", g.coefficients.intercept);
-    read("fragment_intensity", g.coefficients.fragment_intensity);
-    read("precursor_intensity", g.coefficients.precursor_intensity);
-    read("precursor_charge", g.coefficients.precursor_charge);
-    read("mass_ratio", g.coefficients.mass_ratio);
-    read("fragment_iso_cos", g.coefficients.fragment_iso_cos);
-    if (g.model == OpenMS::YieldModel::W)
+    if (j.contains("live_calibration") && !j["live_calibration"].is_null())
     {
-      // ADR-0076: W is a probability and the package chose no threshold, so the method must state one, in (0, 1). The
-      // C# layer always writes a threshold (default 1, the bond_yield default), which this refuses: a W of 1 is never
-      // reached, so a `model: w` block that kept the default would refuse every tested MS3.
-      if (!j.contains("threshold") || j["threshold"].is_null())
-        throw std::invalid_argument("Config: " + path + ".threshold is required under model \"w\": a witness "
-                                    "probability in (0, 1); the model's package tests 0.3, 0.5 and 0.8 and chooses none "
-                                    "(ADR-0079).");
-      if (!(g.threshold > 0.0 && g.threshold < 1.0))
-        throw std::invalid_argument("Config: " + path + ".threshold must be a witness probability in (0, 1) under "
-                                    "model \"w\"; got " + j["threshold"].dump() + " (ADR-0076).");
-      // ADR-0079: apply -- absent or null = true; false is the shadow mode.
-      if (j.contains("apply") && !j["apply"].is_null())
-      {
-        if (!j["apply"].is_boolean())
-          throw std::invalid_argument("Config: " + path + ".apply must be true or false; got " + j["apply"].dump() + " (ADR-0079).");
-        g.apply = j["apply"].get<bool>();
-      }
-    }
-    else if (j.contains("apply") && !j["apply"].is_null())
-      throw std::invalid_argument("Config: " + path + ".apply is a key of model \"w\" only (the shadow mode of the W gate); "
-                                  "it has no meaning under bond_yield (ADR-0079).");
-    else if (!(g.threshold > 0.0))
-      throw std::invalid_argument("Config: " + path + ".threshold must be > 0 expected bonds; got " + j["threshold"].dump()
-                                  + ". Delete the block to switch the gate off (ADR-0069).");
-    // rank_by: absent or null = yield. Case-sensitive and never defaulted from an unknown value, as exploration.order.
-    if (j.contains("rank_by") && !j["rank_by"].is_null())
-    {
-      if (!j["rank_by"].is_string())
-        throw std::invalid_argument("Config: " + path + ".rank_by must be \"yield\" or \"intensity\"; got "
-                                    + j["rank_by"].dump() + " (ADR-0069).");
-      const std::string r = j["rank_by"].get<std::string>();
-      if (r == "yield") g.rank_by = OpenMS::YieldRank::Yield;
-      else if (r == "intensity") g.rank_by = OpenMS::YieldRank::Intensity;
-      else
-        throw std::invalid_argument("Config: " + path + ".rank_by must be \"yield\" or \"intensity\"; got \"" + r
-                                    + "\" (values are case-sensitive; ADR-0069).");
+      if (!j["live_calibration"].is_boolean())
+        throw std::invalid_argument("Config: " + path + ".live_calibration must be true or false; got "
+                                    + j["live_calibration"].dump() + " (ADR-0082).");
+      g.live_calibration = j["live_calibration"].get<bool>();
     }
     return g;
   }
@@ -1068,9 +1034,11 @@ namespace OpenMS
                                     "stage's 9 notches; ADR-0080).");
       quant_.sps_windows = quant["sps_windows"].get<int>();
     }
-    // ADR-0069: the quantification MS3's own yield gate. Absent or null = no gate.
+    // ADR-0082: the quantification MS3's yield gate (ADR-0069) is removed; the 'Q' MS3 is ungated.
     if (quant.contains("ms3_yield_gate") && !quant["ms3_yield_gate"].is_null())
-      quant_.ms3_yield_gate = parseYieldGate(quant["ms3_yield_gate"], "quantification.ms3_yield_gate");
+      throw std::invalid_argument("Config: quantification.ms3_yield_gate is removed (ADR-0082): the predicted bond yield "
+                                  "is gone and W8 was never fitted on quantification MS3, so the 'Q' MS3 is ungated. "
+                                  "Delete the block.");
     {
       const std::string sc = nullableString(quant, "scan", "ms2");
       if (sc == "ms2")       quant_.scan = QuantScan::Ms2;
@@ -1791,18 +1759,15 @@ namespace OpenMS
 
   void Config::validate() const
   {
-    // --- the W gate (ADR-0079) ------------------------------------------------------------------
-    // W was fitted on MS3 of a b or y target after an HCD first stage and a CID MS3 stage, one charge state each, from the
-    // mapped planner of the fragments, coverage and ambiguity objectives (package 17, SPEC 1). Every method that can
-    // produce any other MS3 under model w is refused, never evaluated (owner, 2026-11-18).
+    // --- the MS3 send gate (ADR-0082) -------------------------------------------------------------
+    // W8 was fitted on MS3 of a b or y target with one charge state each and a CID MS3 stage, from the mapped planner of
+    // the fragments, coverage and ambiguity objectives. Every method that can produce any other MS3 under a yield gate
+    // is refused, never evaluated. The MS2 activation is not restricted (owner, 2026-12-17).
     {
-      if (quant_.ms3_yield_gate && quant_.ms3_yield_gate->model == YieldModel::W)
-        throw std::invalid_argument(
-            "Config: quantification.ms3_yield_gate cannot use model \"w\": W predicts that an MS3 shows a bond of its "
-            "target fragment, not reporter quality; use model \"bond_yield\" or no gate (ADR-0079).");
-      const bool w_gate = characterization_.yield_gate && characterization_.yield_gate->model == YieldModel::W;
+      const bool w_gate = characterization_.yield_gate.has_value();
       auto refuse = [](const std::string& what) {
-        throw std::invalid_argument("Config: a yield gate with model \"w\" cannot run with " + what + " (ADR-0079).");
+        throw std::invalid_argument("Config: identification.characterization.yield_gate cannot run with " + what
+                                    + " (ADR-0082).");
       };
       auto upper = [](std::string a) {
         for (char& ch : a) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
@@ -1822,14 +1787,6 @@ namespace OpenMS
             || characterization_.objective == CharacterizationObjective::Discriminating)
           refuse("identification.characterization.mode \"exhaustive\" or \"discriminating\": their raw-mass targets and "
                  "unidentified models cannot fill W's inputs");
-        if (characterization_.send_order != Ms3SendOrder::Ranked)
-          throw std::invalid_argument(
-              "Config: identification.characterization.order must be \"ranked\" under a yield gate with model \"w\": the "
-              "plan is sent in the order W ranks it, and \"random\" and \"interleaved\" send it in another (ADR-0079).");
-        for (const ScanConfig& sc : level(2).scans)
-          if (upper(sc.activation) != "HCD") refuse("an MS2 activation other than HCD (" + sc.activation + ")");
-        for (const std::string& a : level(2).activations)
-          if (upper(a) != "HCD") refuse("an MS2 exploration activation other than HCD (" + a + ")");
         for (const ScanConfig& sc : level(3).scans)
           if (upper(sc.activation) != "CID") refuse("an MS3 activation other than CID (" + sc.activation + ")");
         for (const std::string& a : level(3).activations)
@@ -1947,9 +1904,6 @@ namespace OpenMS
       EventLine(EventLevel::Warn) << "[CONFIG-WARN] quantification.ms3_targets / quantification.sps_windows / "
                                      "ms_settings.ms3_quant are set but quantification.scan is \"ms2\", which reads "
                                      "none of them (ADR-0064, ADR-0080).";
-    if (quant_.enabled && quant_.scan == QuantScan::Ms2 && quant_.ms3_yield_gate)
-      EventLine(EventLevel::Warn) << "[CONFIG-WARN] quantification.ms3_yield_gate is set but quantification.scan is "
-                                     "\"ms2\", which acquires no quantification MS3 for it to gate (ADR-0069).";
 
     if (quant_.enabled)
     {

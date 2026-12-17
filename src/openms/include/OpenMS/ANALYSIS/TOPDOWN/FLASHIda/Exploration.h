@@ -205,9 +205,6 @@ namespace OpenMS
       /// ADR-0066: the governed MS3 plan, when characterization.per_proteoform governs this dispatch (an identified
       /// model and an MS2 context). Engaged even when it holds no item: the empty plan still replaces the unsent one.
       std::optional<GovernedMs3> governed;
-      /// ADR-0079: the plan's W gate (its records are the plan's ms3_gate.tsv rows); null when no `model: w` gate
-      /// planned this dispatch.
-      std::shared_ptr<WitnessGate> witness;
     };
 
     /// Result of feedResult: commands plus exploration per-variant metadata
@@ -305,8 +302,6 @@ namespace OpenMS
       /// whose pre-scans found a proteoform -- the command of the first such pre-scan (every pre-scan of a sweep
       /// isolates the same windows). The caller buys the sweep's Window scans from it, if they are on.
       std::optional<ScanCommand> window_ctx;
-      /// ADR-0079: the W gate of the MS3 plan a completing MS2 sweep's winner made; null when none.
-      std::shared_ptr<WitnessGate> witness;
     };
 
     /// The MEASURING half of initiateNextLevel (ADR-0062): the match and the report it shapes, computed
@@ -434,25 +429,24 @@ namespace OpenMS
                                     const FragmentAnalysis::SearchedPrSM* searched = nullptr) const;
 
     /// Everything from the dispatch gate on: tracker seeding, planNextScans, the MS3 builds.
-    /// @p witness_ctx (ADR-0079): the plan-level W inputs the caller filled; completed here from @p search (the
-    /// parent's identification) and handed to the plan's W gate. Null: no W gate plans this dispatch.
+    /// @p witness_ctx (ADR-0082): the plan-level inputs of the send gate the caller filled; completed here from @p search
+    /// (the parent's identification) and handed to dispatchFromModel, which registers every MS3 it builds with the
+    /// queue's gate. Null: no send gate, nothing registered.
     NextLevelResult applyNextLevel(const NextLevelSearch& search, int msn_level, const DeconvolvedSpectrum& result,
                                    double faims_cv, ScanCommandQueue& queue, const ScanCommand* ms_ctx = nullptr,
                                    ProteoformTracker* tracker = nullptr, int precursor_id = 0,
                                    WitnessPlanContext* witness_ctx = nullptr);
 
-    /// ADR-0079: the parent-level W inputs the parent's identification gives (id_score, x_ms2_ions, the search's
+    /// The parent-level W inputs the parent's identification gives (id_score, x_ms2_ions, the search's
     /// fragment, tag and coverage counts), as the parent's identification.tsv and scan_results.tsv rows print them. A
     /// sweep winner's context is left as its provider filled it (from the winner's own logged rows).
     static void completeWitnessContext(WitnessPlanContext& ctx, const NextLevelSearch& search);
 
-    /// ADR-0079: the trees `model: w` gates score with (owned by FLASHIda); null until set, and then no W gate runs.
-    void setWitnessModel(const WitnessModel* model) { witness_model_ = model; }
     /// ADR-0081: the run's mass offsets, owned by FLASHIda. An MS3 sweep scores its variants at the MS3 estimate and feeds
     /// it. Read and written only under analysis_mutex_. Null (unit tests): offset 0, nothing fed.
     void setMassOffsets(MassOffsets* offsets) { mass_offsets_ = offsets; }
-    /// ADR-0079: the plan-level W context of an MS3 plan whose parent is @p parent_ms2 (FLASHIda's buffer, clock and the
-    /// parent's logged rows); used where the MS3 of an MS2-sweep winner is planned. Null: no W context.
+    /// ADR-0082: the plan-level send-gate context of an MS3 plan whose parent is @p parent_ms2 (the gate's state, the clock
+    /// and the parent's logged rows); used where the MS3 of an MS2-sweep winner is planned. Null: no send gate.
     using WitnessContextProvider = std::function<std::unique_ptr<WitnessPlanContext>(const ScanCommand& parent_ms2)>;
     void setWitnessContextProvider(WitnessContextProvider p) { witness_ctx_provider_ = std::move(p); }
 
@@ -466,6 +460,8 @@ namespace OpenMS
     /// Governed (ADR-0066: characterization.per_proteoform, an identified model, @p ms_ctx): the plan is made against
     /// the proteoform's registry snapshot through the tracker's Ms3PlanGate and returned in `governed` -- items, their
     /// contexts, the key and the snapshot generation -- with `commands` and `ms3_contexts` left empty.
+    /// With @p witness_ctx (ADR-0082: a send gate), every MS3 built here is registered with the queue's gate before the
+    /// caller pushes it (ScanCommandQueue::registerMs3Gate): its 30 plan inputs, the survey kind, the plan time.
     NextLevelResult dispatchFromModel(int precursor_id, const DeconvolvedSpectrum& result, double faims_cv,
                                       ScanCommandQueue& queue, const ScanCommand* ms_ctx, ProteoformTracker* tracker,
                                       MS3FragmentMatcher::ProteoformContext proto_ctx,
@@ -487,14 +483,13 @@ namespace OpenMS
       double ms2_intensity = 0;
       double window_snr = 0;        ///< on the identification scan, the value the SNR test read
       std::vector<int> cys_positions;
-      double predicted_bond_yield = -1.0;   ///< E the yield gate read; -1 with no gate
-      std::string status;           ///< anchor | window | overlap | snr | yield | no_room
+      std::string status;           ///< anchor | window | overlap | snr | no_room
     };
 
     struct QuantDispatch
     {
       std::vector<ScanCommand> commands;   ///< the quantification MS3s, most intense labelled fragment first
-      std::string outcome = "none";        ///< bought | no_cysteine | no_labelled_fragment | yield_refused (ADR-0069) (identification.tsv quant_ms3)
+      std::string outcome = "none";        ///< bought | no_cysteine | no_labelled_fragment (identification.tsv quant_ms3)
       std::vector<QuantPoolRow> pool_rows; ///< ADR-0080: every pool peak in pool order (quant_ms3.tsv)
     };
 
@@ -505,7 +500,7 @@ namespace OpenMS
     /// two-stage MS3s marked 'Q': stage 0 the MS2's own isolation and activation, stage 1 the fragment with
     /// @p quant_scan's parameters, priority 1. Nothing is pushed.
     /// ADR-0080: each MS3's stage 1 has up to @p sps_windows windows: that target as the anchor, then the strongest
-    /// unused SPS pool peaks (ProteoformTracker::labelledPeaks with window SNR > 1 and, gated, an admitted yield) whose
+    /// unused SPS pool peaks (ProteoformTracker::labelledPeaks with window SNR > 1; ADR-0082: no yield test) whose
     /// windows overlap none already chosen for it. A peak taken as a window is never an anchor. At 1 it is ADR-0064.
     QuantDispatch dispatchQuant(int precursor_id, const FragmentAnalysis::ProteoformMatch& frag_result,
                                 const DeconvolvedSpectrum& result, double faims_cv, ScanCommandQueue& queue,
@@ -581,9 +576,8 @@ namespace OpenMS
 
     /// Maps tracking_id (int) -> {group_id, variant_index} for variant result routing
     std::unordered_map<int, VariantRef> variant_tracking_map_;
-    const WitnessModel* witness_model_ = nullptr;   ///< ADR-0079: setWitnessModel
     MassOffsets* mass_offsets_ = nullptr;           ///< ADR-0081: setMassOffsets
-    WitnessContextProvider witness_ctx_provider_;   ///< ADR-0079: setWitnessContextProvider
+    WitnessContextProvider witness_ctx_provider_;   ///< ADR-0082: setWitnessContextProvider
 
     /// Next group ID (monotonically increasing)
     int next_group_id_ = 1;

@@ -39,6 +39,7 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/MS3FragmentMatcher.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms2Params.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3Registry.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3SendGate.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/NotchSelection.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/PlanUnit.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanCommand.h>
@@ -91,6 +92,14 @@ namespace OpenMS
     int added = 0;    ///< units inserted
     int adjusted = 0; ///< adjustable commands rewritten
     std::vector<int> withdrawn_rescue_ids; ///< closeOut only: queued rescue scans withdrawn (also in dropped_scan_ids)
+  };
+
+  /// An ungoverned MS3 the send gate refused (ADR-0082 d.6), with the other variants of its CE sweep: what the analysis
+  /// thread forgets (precursor ids, MS2 contexts) and the Exploration group it drops.
+  struct Ms3Refused
+  {
+    std::vector<int> scan_ids;
+    int sweep_group_id = 0;   ///< 0 = a single MS3
   };
 
   /**
@@ -214,6 +223,10 @@ namespace OpenMS
     /// Dequeue next command by priority (0 = highest). Returns nullopt if all queues empty.
     std::optional<ScanCommand> dequeue();
 
+    /// Push every command of @p cmds, in order, in ONE queue_mutex_ hold (ADR-0082 d.6): an ungoverned MS3 plan, so the
+    /// drain sees a CE sweep whole when it decides at the sweep's first variant.
+    void pushAll(const std::vector<ScanCommand>& cmds);
+
     /// Push @p cmd and take the next command in ONE lock acquisition.
     ///
     /// push() and dequeue() are each thread-safe; the SEQUENCE is not. Between them the lock is
@@ -274,6 +287,9 @@ namespace OpenMS
     /// A plan unit's expired member leaves the registry; an uncommitted unit that empties is discarded
     /// with its stamps.
     void cleanupExpired();
+
+    /// The wide MS3 fragment ProForma stashed for @p scan_id at buildMS3 time, read without taking it ("" if none).
+    std::string peekMS3Proteoform(int scan_id) const;
 
     /// Take (find + erase + return) the wide MS3 fragment ProForma stashed for @p scan_id at buildMS3 time;
     /// returns "" if absent (non-MS3 command, or already taken). Thread-safe (acquires queue_mutex_).
@@ -360,6 +376,24 @@ namespace OpenMS
     /// that are not plan units (MS3s, follow-ups, a bought R) -- except a registered rescue scan still queued, which
     /// is withdrawn (ADR-0068; withdrawn_rescue_ids). The caller closes / drops the returned groups after.
     ReplanResult closeOut(int nominal_mass, const std::vector<MemoryStamp>& stamps);
+
+    // ---- the MS3 send gate (ADR-0082; inert unless setSendGate was given a gate) ----------------------------------
+    /// Attach the send gate FLASHIda owns. Set once, before any thread runs; null = no gate.
+    void setSendGate(const Ms3SendGate* gate) { send_gate_ = gate; }
+
+    /// Register the planned MS3 @p scan_id with the gate, BEFORE it is pushed: its plan-time record, read when the MS3
+    /// reaches the head of the queue. Assigns plan.plan_pos: 1 + the MS3 of plan.parent_id registered before it (the
+    /// characterization MS3 of one parent, in the planner's push order; a refused or expired sibling still counts).
+    /// A no-op without a gate.
+    void registerMs3Gate(int scan_id, Ms3GatePlan plan);
+
+    /// Move out the gate decisions dequeue_ made since the last call, in decision order: the drain writes them
+    /// (ms3_gate.tsv, [MS3-W]) outside queue_mutex_.
+    std::vector<Ms3GateRecord> takeMs3GateRecords();
+
+    /// Move out the ungoverned MS3 the gate refused (a governed one goes to the expiry inbox, takeMs3Expired): the
+    /// analysis thread forgets their ids and drops their sweep groups.
+    std::vector<Ms3Refused> takeMs3Refused();
 
     /// Take (find + erase) the decision info written for @p scan_id; nullopt for commands no survey decided.
     std::optional<DecisionInfo> takeDecisionInfo(int scan_id);
@@ -562,6 +596,7 @@ namespace OpenMS
       uint64_t generation = 0;                                 ///< commit count
       std::vector<std::pair<uint64_t, Ms3Cleavage>> commit_log;
       std::set<std::pair<int, int>> committed_owner_nominals;  ///< (precursor id, nominal) of committed items
+      int gate_sent = 0;                                       ///< ADR-0082: MS3 (a sweep counts once) the send gate sent
     };
     std::map<int, Ms3Entry> ms3_entries_;
     std::unordered_map<int, std::pair<int, int>> ms3_item_of_;   ///< queued MS3 scan id -> (entry, item)
@@ -575,6 +610,27 @@ namespace OpenMS
     void removeQueuedMs3_(const std::set<int>& ids);
     /// The dequeue commit of a registered MS3 (caller holds the lock; a miss for an unregistered command).
     void commitMs3_(int scan_id);
+
+    // ---- the MS3 send gate (ADR-0082). All guarded by queue_mutex_. ---------------------------------------------
+    const Ms3SendGate* send_gate_ = nullptr;
+    /// Queued (and planned, not yet pushed) gated MS3: scan id -> its plan-time record. Erased at the dequeue (sent or
+    /// refused), and wherever a queued command leaves (forgetQueued_, removeQueuedMs3_, a reconciled governed item).
+    std::unordered_map<int, Ms3GatePlan> ms3_gate_plans_;
+    /// Parent MS2 tracking id -> its MS3 registered so far (plan_pos); bounded in insertion order.
+    std::unordered_map<std::string, int> gate_plan_count_;
+    std::deque<std::string> gate_plan_order_;
+    /// Without per_proteoform, the unit is the precursor id: precursor id -> MS3 sent (a sweep counts once).
+    std::unordered_map<int, int> gate_sent_by_precursor_;
+    /// The decisions since the last takeMs3GateRecords, and the refused ungoverned MS3 since the last takeMs3Refused.
+    std::vector<Ms3GateRecord> gate_records_;
+    std::vector<Ms3Refused> ms3_refused_inbox_;
+    /// Decide the gated MS3 @p cmd at the head of the queue (still in its deque): true = it goes out (its
+    /// witness_probability set to W_live); false = refused and removed, with its sweep's other variants (caller holds
+    /// the lock; a command without a plan record goes out untouched).
+    bool gateMs3_(ScanCommand& cmd);
+    /// Remove the refused MS3 @p scan_id and the queued variants of its sweep @p sweep_group_id: a governed one's item
+    /// goes to the expiry inbox (its give-back), an ungoverned one to the refusal inbox (caller holds the lock).
+    void refuseMs3_(int scan_id, int sweep_group_id);
 
     /// Remove every queued command of the units in @p leaving, then the units (caller holds queue_mutex_). Records
     /// the dropped scan ids in @p r; the caller has already chosen the units and gathered their groups.

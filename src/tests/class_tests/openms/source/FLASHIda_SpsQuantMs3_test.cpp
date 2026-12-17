@@ -346,7 +346,7 @@ START_SECTION(replay_fi_ms3_mix)
 
     int passing = 0;
     for (const auto& row : r10.pool.rows)
-      if (row[r10.pool.colIndex("status")] != "snr" && row[r10.pool.colIndex("status")] != "yield") ++passing;
+      if (row[r10.pool.colIndex("status")] != "snr") ++passing;   // ADR-0082: no yield status any more
     if (passing > best_passing)
     {
       best_passing = passing;

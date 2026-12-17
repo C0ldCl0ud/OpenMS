@@ -15,7 +15,6 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/EngineClock.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIdaBridgeFunctions.h>  // the C export ProcessScan (ADR-0051)
-#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3YieldModel.h>  // ADR-0069: the row's E recomputed
 #include "FLASHIda_EventCapture.h"
 
 #include "FLASHIda_TestHelpers.h"  // ground-truth harness: ScanData/loadTsvScans/AcqResult/runInterleaved/runFullCycle
@@ -40,6 +39,7 @@
 #include <cstdio>     // std::remove
 #include <future>     // std::async / std::future_status -- the drain-blocking pins
 #include <mutex>      // std::unique_lock over FLASHIdaTestAccess::analysisMutex
+#include <memory>     // std::make_shared: the send-gate sections count decisions in the gate's W hook
 #include <iostream>   // the drain pins report which path they covered
 
 using namespace OpenMS;
@@ -1511,37 +1511,17 @@ namespace
   }
 }
 
-// ===== The W gate (ADR-0079), helpers at file scope ==================================================================
+// ===== The cytC MS3 drive, helpers at file scope ======================================================================
+// The send-gate sections (ADR-0082) drive it with a yield gate, W set per decision through the gate's test hook.
 namespace
 {
-  /// The cytC recipe of yield_gate_row_equals_decision (per-proteoform cytC fragments, three targets) under model w at
-  /// @p threshold, the MS3 stage CID (the model's scope). @p apply false: the shadow mode. @p gated false: no yield gate.
-  std::string wCytcJson(const std::string& dir, double threshold, bool apply = true, bool gated = true)
+  /// The per-proteoform cytC fragments recipe (three targets), the MS3 stage CID (the W model's scope), no yield gate.
+  std::string wCytcJson(const std::string& dir)
   {
     nlohmann::json j = nlohmann::json::parse(ms3_mode1_json);
     j["deconvolution"]["tqscore_threshold"] = 0.0;
     j["ms_settings"]["ms3"]["activation"] = "CID";
     j["identification"]["characterization"] = {{"mode", "fragments"}, {"max_targets", 3}, {"per_proteoform", true}};
-    if (gated)
-      j["identification"]["characterization"]["yield_gate"] = {{"model", "w"}, {"threshold", threshold}, {"apply", apply}};
-    j["runtime"] = {{"log_dir", dir}};
-    return j.dump();
-  }
-
-  /// The same cytC recipe, ungoverned, with an MS3 CE sweep of three variants (25, 30, 35) and a Monitor scan while it
-  /// runs, under model w at @p threshold.
-  std::string wSweepJson(const std::string& dir, double threshold)
-  {
-    nlohmann::json j = nlohmann::json::parse(ms3_mode1_json);
-    j["deconvolution"]["tqscore_threshold"] = 0.0;
-    j["ms_settings"]["ms3"]["activation"] = "CID";
-    j["identification"]["characterization"] = {
-        {"mode", "fragments"},
-        {"max_targets", 3},
-        {"exploration",
-         {{"metric", "mass_count"}, {"ce_min", 25.0}, {"ce_max", 35.0}, {"ce_step", 5.0},
-          {"monitor_ms1", {{"enabled", true}, {"interval_ms", 30000}}}}},
-        {"yield_gate", {{"model", "w"}, {"threshold", threshold}}}};
     j["runtime"] = {{"log_dir", dir}};
     return j.dump();
   }
@@ -1577,32 +1557,66 @@ namespace
     return out;
   }
 
-  /// A threshold between the targets' W of @p g: the middle of their widest gap, so it both admits and refuses; 0 when
-  /// fewer than two distinct W were scored.
-  double wThresholdBetween(const WGateRows& g)
-  {
-    std::vector<double> ws;
-    for (size_t i = 0; i < g.rows.size(); ++i)
-      if (!std::isnan(g.num(i, "target_w"))) ws.push_back(g.num(i, "target_w"));
-    std::sort(ws.begin(), ws.end());
-    ws.erase(std::unique(ws.begin(), ws.end()), ws.end());
-    double gap = 0.0, t = 0.0;
-    for (size_t i = 1; i < ws.size(); ++i)
-      if (ws[i] - ws[i - 1] > gap)
-      {
-        gap = ws[i] - ws[i - 1];
-        t = 0.5 * (ws[i] + ws[i - 1]);
-      }
-    return t;
-  }
-
   struct WRun
   {
     std::string events;
     AcqResult acq;
   };
 
-  /// The whole cytC drive of yield_gate_row_equals_decision on @p cfg, its events captured.
+  /// wCytcJson with a yield gate of @p thresholds (ADR-0082), per_proteoform @p per_proteoform, and with @p sweep an MS3
+  /// CE sweep (CID, 15-35 in steps of 5: five variants per target).
+  std::string sendGateCytcJson(const std::string& dir, const std::vector<double>& thresholds, bool per_proteoform,
+                               bool sweep = false)
+  {
+    nlohmann::json j = nlohmann::json::parse(wCytcJson(dir));
+    j["identification"]["characterization"]["per_proteoform"] = per_proteoform;
+    j["identification"]["characterization"]["yield_gate"] = {{"thresholds", thresholds}};
+    if (sweep)
+      j["identification"]["characterization"]["exploration"] = {{"metric", "fragment_count"}, {"ce_min", 15.0}, {"ce_max", 35.0},
+                                                                {"ce_step", 5.0}};
+    return j.dump();
+  }
+
+  /// The cytC drive with a send gate whose W is @p w(n, scan id) for the n-th decision (0-based), its events captured;
+  /// then one scan the engine refuses at its id gate, so the analysis thread takes the last refusals (every processScan
+  /// does, before any gate). @p after: called with the engine before it is destroyed.
+  WRun runSendGateCytc(const std::string& cfg, const std::function<double(int, int)>& w,
+                       const std::function<void(FLASHIda&)>& after = nullptr)
+  {
+    WRun r;
+    auto ms1 = loadTsvScans(ms1_cytc_tsv_path);
+    auto ms2 = loadTsvScans(ms2_cytc_fresh_tsv_path);
+    if (ms1.empty() || ms2.empty()) return r;
+    {
+      EventCapture cap;
+      {
+        FLASHIda ida(const_cast<char*>(cfg.c_str()));
+        Ms3SendGate* gate = FLASHIdaTestAccess::sendGate(ida);
+        if (gate != nullptr)
+        {
+          auto n = std::make_shared<int>(0);
+          FLASHIdaTestAccess::setGateW(*gate, [n, w](int id, double) { return w((*n)++, id); });
+        }
+        r.acq = runInterleaved(&ida, ms1, ms2, nullptr, 4000);
+        const ScanData& s = ms1.back();
+        ida.processScan(s.mzs.data(), s.ints.data(), (int)s.mzs.size(), s.rt, 1, "!!!", 0.0, 0);   // id 0: never minted
+        ida.waitForSearchIdle();
+        if (after) after(ida);
+      }
+      r.events = cap.str();
+    }
+    return r;
+  }
+
+  /// The tracking ids of @p cmds.
+  std::set<std::string> idsOf(const std::vector<ScanCommand>& cmds)
+  {
+    std::set<std::string> out;
+    for (const auto& c : cmds) out.insert(ScanCommandQueue::encode(c.scan_id));
+    return out;
+  }
+
+  /// The whole cytC drive on @p cfg, its events captured.
   WRun runWCytc(const std::string& cfg)
   {
     WRun r;
@@ -1669,30 +1683,6 @@ namespace
       }
     }
     return r;
-  }
-
-  /// The MS3 rows of scan_commands.tsv: tracking id -> witness_probability.
-  std::map<std::string, std::string> wMs3Probability(const std::string& dir)
-  {
-    std::map<std::string, std::string> out;
-    const auto t = TSVFile::parse(dir + "/scan_commands.tsv");
-    for (const auto& row : t.rows)
-      if (cell(t, row, "ms_level") == "3") out[cell(t, row, "tracking_id")] = cell(t, row, "witness_probability");
-    return out;
-  }
-
-  /// The MS3 a drive sent, without their ids: ion, fragment charge and the MS3 stage's energy, in send order.
-  std::vector<std::string> wMs3Shape(const AcqResult& a)
-  {
-    std::vector<std::string> out;
-    for (const ScanCommand& c : a.ms3_cmds)
-    {
-      const std::string d(c.scan_description);
-      const size_t at = d.rfind('@');
-      out.push_back((at == std::string::npos ? d : d.substr(at)) + "/" + std::to_string(c.stages[1].charge_state) + "/"
-                    + std::to_string(c.stages[1].collision_energy));
-    }
-    return out;
   }
 }
 
@@ -4806,499 +4796,6 @@ START_SECTION(rescue_exploration_variants_buy_no_rescue)
 }
 END_SECTION
 
-// ===== The MS3 yield gate (ADR-0069) end to end ==================================================================
-//
-// T18. The per-proteoform cytC recipe with identification.characterization.yield_gate at 25 expected bonds (today's
-// MS3 of this recipe are at E 7..44, median 28: the gate both admits and refuses). Every MS3 row's predicted_bond_yield
-// is at or above 25 and equals E recomputed from the row's own cells; every refused line's e is below 25; every other
-// row is -1.
-//
-// FAILS UNDER: a row whose E is not the decision value (recomputed from different inputs), a refused MS3 still
-// acquired, or the column written on a row no gate tested.
-START_SECTION(yield_gate_row_equals_decision)
-{
-  auto ms1 = loadTsvScans(ms1_cytc_tsv_path);
-  auto ms2 = loadTsvScans(ms2_cytc_fresh_tsv_path);
-  ABORT_IF(ms1.empty() || ms2.empty())
-  const std::string dir = freshLogDir("yield_gate_cytc");
-  nlohmann::json j = nlohmann::json::parse(ms3_mode1_json);
-  j["deconvolution"]["tqscore_threshold"] = 0.0;
-  j["identification"]["characterization"] = {{"mode", "fragments"}, {"max_targets", 3}, {"per_proteoform", true},
-                                             {"yield_gate", {{"threshold", 25.0}}}};
-  j["runtime"] = {{"log_dir", dir}};
-  const std::string cfg = j.dump();
-  std::string events;
-  std::vector<ScanCommand> ms3;
-  {
-    EventCapture cap;
-    {
-      FLASHIda ida(const_cast<char*>(cfg.c_str()));
-      ms3 = runInterleaved(&ida, ms1, ms2, nullptr, 4000).ms3_cmds;
-    }
-    events = cap.str();
-  }
-  TEST_EQUAL(ms3.empty(), false)   // non-vacuity: the gate admits
-  TEST_EQUAL(events.find("[MS3-YIELD] gate=characterization") != std::string::npos, true)   // ... and refuses
-
-  // Every refused line's e is below the threshold.
-  int refused = 0;
-  for (size_t pos = events.find("verdict=refused"); pos != std::string::npos; pos = events.find("verdict=refused", pos + 1))
-  {
-    const size_t e_at = events.find(" e=", pos);
-    ABORT_IF(e_at == std::string::npos)
-    TEST_EQUAL(std::stod(events.substr(e_at + 3)) < 25.0, true)
-    ++refused;
-  }
-  TEST_EQUAL(refused > 0, true)
-
-  // Every row: an MS3's E at or above 25 and equal to E recomputed from its own cells; anything else -1.
-  auto t = TSVFile::parse(dir + "/scan_commands.tsv");
-  ABORT_IF(t.colIndex("predicted_bond_yield") < 0)
-  int ms3_rows = 0;
-  for (const auto& row : t.rows)
-  {
-    const std::string pby = cell(t, row, "predicted_bond_yield");
-    if (cell(t, row, "ms_level") != "3")
-    {
-      TEST_EQUAL(pby, std::string("-1"))
-      continue;
-    }
-    ++ms3_rows;
-    auto pair = [&](const char* col) {
-      const std::string v = cell(t, row, col);
-      const size_t semi = v.find(';');
-      return std::make_pair(std::stod(v.substr(0, semi)), std::stod(v.substr(semi + 1)));
-    };
-    YieldInputs in;
-    in.i_prec = pair("precursor_intensity").first;
-    in.i_frag = pair("precursor_intensity").second;
-    in.m_prec = pair("mono_mass").first;
-    in.m_frag = pair("mono_mass").second;
-    in.iso_cos = pair("iso_cos").second;
-    const std::string charges = cell(t, row, "charge");
-    in.z_prec = std::stod(charges.substr(0, charges.find_first_of(";,")));
-    in.length = std::stoi(cell(t, row, "ion_index"));
-    const double e = std::stod(pby);
-    TEST_EQUAL(e >= 25.0, true)
-    // The cells print at the stream default (6 significant digits), so the recomputation agrees to a fraction of E.
-    TEST_EQUAL(std::abs(predictBondYield(YieldCoefficients{}, in).e - e) <= 1e-3 * e, true)
-  }
-  TEST_EQUAL(ms3_rows, static_cast<int>(ms3.size()))
-}
-END_SECTION
-
-// T19. The quantification MS3's yield gate on the iodoTMT fixture: ungated, the identification buys one 'Q' MS3, at a
-// predicted bond yield below 1. With quantification.ms3_yield_gate at 1 that fragment is refused (a refused line names
-// it) and any Q bought instead is at E >= 1; at 0.5 the same fragment is bought again and its row carries its E.
-//
-// FAILS UNDER: a quantification gate that is not applied (the ungated fragment bought at threshold 1), or one that
-// refuses at the wrong side of the threshold (not bought at 0.5).
-START_SECTION(quant_ms3_yield_refused_hands_on)
-{
-  auto ionOf = [](const ScanCommand& c) {
-    std::string ion;
-    decodeTrailingIonKey(c.scan_description, ion);
-    return ion;
-  };
-  auto rowE = [](const std::string& dir, const ScanCommand& c) {
-    auto t = TSVFile::parse(dir + "/scan_commands.tsv");
-    for (const auto& row : t.rows)
-      if (cell(t, row, "tracking_id") == ScanCommandQueue::encode(c.scan_id)) return std::stod(cell(t, row, "predicted_bond_yield"));
-    return -2.0;
-  };
-  auto withGate = [](const std::string& dir, double threshold, const char* rank_by = nullptr) {
-    nlohmann::json j = nlohmann::json::parse(quantMs3Json(dir, "ms3", 10.0));
-    if (threshold > 0) j["quantification"]["ms3_yield_gate"] = {{"threshold", threshold}};
-    if (threshold > 0 && rank_by != nullptr) j["quantification"]["ms3_yield_gate"]["rank_by"] = rank_by;
-    return j.dump();
-  };
-
-  const std::string d0 = freshLogDir("quant_ms3_yield_off");
-  const QuantMs3Run off = runQuantMs3(d0, withGate(d0, 0));
-  TEST_EQUAL(off.quant_ms3.size(), 1)
-  ABORT_IF(off.quant_ms3.size() != 1)
-  const std::string bought_ion = ionOf(off.quant_ms3[0]);
-  const double e_off = predictBondYield(YieldCoefficients{}, yieldInputsOf(off.quant_ms3[0])).e;
-  TEST_EQUAL(e_off < 1.0 && e_off > 0.5, true)   // the fixture sits between the two thresholds
-  TEST_REAL_SIMILAR(rowE(d0, off.quant_ms3[0]), -1.0)   // gate off: the row is -1
-
-  const std::string d1 = freshLogDir("quant_ms3_yield_1");
-  std::string log;
-  QuantMs3Run at1;
-  {
-    EventCapture cap;
-    at1 = runQuantMs3(d1, withGate(d1, 1.0));
-    log = cap.str();
-  }
-  TEST_EQUAL(log.find("[MS3-YIELD] gate=quantification") != std::string::npos, true)
-  TEST_EQUAL(log.find("ion=" + bought_ion) != std::string::npos, true)
-  for (const ScanCommand& c : at1.quant_ms3)
-  {
-    TEST_EQUAL(ionOf(c) == bought_ion, false)
-    TEST_EQUAL(rowE(d1, c) >= 1.0, true)
-  }
-  // Nothing bought instead: the identification row says why -- the yield gate, not a missing labelled fragment.
-  if (at1.quant_ms3.empty())
-  {
-    auto idf = TSVFile::parse(d1 + "/identification.tsv");
-    int yield_refused_rows = 0;
-    for (const auto& row : idf.rows)
-      if (cell(idf, row, "ms_level") == "2" && cell(idf, row, "closed_out") == "1")
-        yield_refused_rows += (cell(idf, row, "quant_ms3") == "yield_refused") ? 1 : 0;
-    TEST_EQUAL(yield_refused_rows > 0, true)
-  }
-
-  // rank_by intensity: the strongest labelled fragment is walked first, so at 0.5 it is bought again.
-  const std::string d2 = freshLogDir("quant_ms3_yield_half");
-  const QuantMs3Run half = runQuantMs3(d2, withGate(d2, 0.5, "intensity"));
-  TEST_EQUAL(half.quant_ms3.size(), 1)
-  ABORT_IF(half.quant_ms3.size() != 1)
-  TEST_EQUAL(ionOf(half.quant_ms3[0]), bought_ion)
-  TEST_EQUAL(std::abs(rowE(d2, half.quant_ms3[0]) - e_off) <= 1e-3, true)
-
-  // rank_by yield (the default): at 0.5 the fragment bought has the highest predicted yield of the buyable ones, so
-  // its E is at least that of the strongest fragment, which passes at this threshold.
-  const std::string d3 = freshLogDir("quant_ms3_yield_half_ranked");
-  const QuantMs3Run ranked = runQuantMs3(d3, withGate(d3, 0.5, "yield"));
-  TEST_EQUAL(ranked.quant_ms3.size(), 1)
-  ABORT_IF(ranked.quant_ms3.size() != 1)
-  TEST_EQUAL(rowE(d3, ranked.quant_ms3[0]) >= e_off - 1e-3, true)
-}
-END_SECTION
-
-// ===== The W gate (ADR-0079) end to end ===========================================================================
-//
-// A threshold that should both send and refuse is learned from the fixture: a first run at a threshold every candidate
-// passes gives the W the model returns on it, and the second runs at the middle of their widest gap.
-
-// Every sent MS3's witness_probability is the W its ms3_gate.tsv rows decided it at; every row with a tracking id is a
-// sent MS3 and every sent MS3 has its row; no MS3 without a row is sent.
-// FAILS UNDER: a logged W that is not the decision value, a sent MS3 without its gate row, or a row naming an MS3 that
-// was never sent.
-START_SECTION(w17_row_equals_decision)
-{
-  const std::string dir = freshLogDir("w17_row");
-  const WRun run = runWCytc(wCytcJson(dir, 1e-6));
-  ABORT_IF(run.acq.ms3_cmds.empty())
-  const WGateRows g = wGateRows(dir);
-  const std::map<std::string, std::string> sent = wMs3Probability(dir);
-  int rows_with_id = 0;
-  for (size_t i = 0; i < g.rows.size(); ++i)
-  {
-    const std::string& id = g.at(i, "tracking_id");
-    if (id.empty()) continue;
-    ++rows_with_id;
-    TEST_EQUAL(g.at(i, "reason"), "sent")
-    TEST_EQUAL(g.at(i, "applied"), "1")
-    const auto it = sent.find(id);
-    TEST_EQUAL(it != sent.end(), true)
-    if (it != sent.end()) TEST_REAL_SIMILAR(std::stod(it->second), g.num(i, "target_w"))
-    TEST_EQUAL(g.at(i, "model_sha8"), "5d3f44a9")
-  }
-  TEST_EQUAL(rows_with_id, static_cast<int>(sent.size()))
-  TEST_EQUAL(rows_with_id > 0, true)
-}
-END_SECTION
-
-// The plan takes, from the top of the W ranking, the targets with W >= threshold, at most max_targets (3) per plan, sent
-// in W order; one below the threshold is refused, one above that finds no place is not_chosen.
-// FAILS UNDER: a plan sent in the planner's order, a refused target sent, or a place left free while one above the
-// threshold is not_chosen.
-START_SECTION(w17_rank_by_w_fills_max_targets)
-{
-  const std::string cal_dir = freshLogDir("w17_rank_cal");
-  runWCytc(wCytcJson(cal_dir, 1e-6));
-  const double t = wThresholdBetween(wGateRows(cal_dir));
-  ABORT_IF(!(t > 0.0))
-  const std::string dir = freshLogDir("w17_rank");
-  runWCytc(wCytcJson(dir, t));
-  const WGateRows g = wGateRows(dir);
-  ABORT_IF(g.rows.empty())
-  std::map<std::string, std::vector<size_t>> by_plan;
-  for (size_t i = 0; i < g.rows.size(); ++i) by_plan[g.at(i, "parent_tracking_id") + "|" + g.at(i, "plan_ts")].push_back(i);
-  int refused = 0, sent = 0;
-  for (const auto& [plan, idx] : by_plan)
-  {
-    double lowest_sent = 2.0, highest_not_sent = -1.0;
-    int sent_targets = 0, not_chosen = 0;
-    std::vector<std::pair<int, double>> sent_by_rank;
-    for (size_t i : idx)
-    {
-      if (g.at(i, "variant") != "0") continue;
-      const std::string& reason = g.at(i, "reason");
-      const double w = g.num(i, "target_w");
-      if (reason == "sent")
-      {
-        ++sent_targets;
-        lowest_sent = std::min(lowest_sent, w);
-        sent_by_rank.emplace_back(static_cast<int>(g.num(i, "w_rank")), w);
-        TEST_EQUAL(w >= t, true)
-      }
-      else
-      {
-        if (reason == "below_threshold") TEST_EQUAL(w < t, true)
-        if (reason == "not_chosen") ++not_chosen;
-        if (reason == "not_chosen") highest_not_sent = std::max(highest_not_sent, w);
-      }
-      refused += reason == "below_threshold" ? 1 : 0;
-    }
-    sent += sent_targets;
-    TEST_EQUAL(sent_targets <= 3, true)
-    if (not_chosen > 0) TEST_EQUAL(sent_targets, 3)                 // a not_chosen target means every place is taken
-    if (not_chosen > 0) TEST_EQUAL(highest_not_sent <= lowest_sent, true)
-    std::sort(sent_by_rank.begin(), sent_by_rank.end());
-    for (size_t k = 1; k < sent_by_rank.size(); ++k) TEST_EQUAL(sent_by_rank[k - 1].second >= sent_by_rank[k].second, true)
-  }
-  TEST_EQUAL(refused > 0, true)   // non-vacuity: the learned threshold refuses
-  TEST_EQUAL(sent > 0, true)      // and sends
-}
-END_SECTION
-
-// Nothing is re-scored: an MS3 the plan sent waits in the queue as it was sent -- no later MS1 withdraws it or moves its
-// W -- and every queued MS3 is acquired.
-// FAILS UNDER: a re-score at an MS1 (an MS3 withdrawn, or its row's W not its plan's).
-START_SECTION(w17_no_rescore_after_ms1)
-{
-  const std::string dir = freshLogDir("w17_norescore");
-  const WRun run = runWCytc(wCytcJson(dir, 1e-6));
-  ABORT_IF(run.acq.ms3_cmds.empty())
-  TEST_EQUAL(run.events.find("reason=witness_rescore") == std::string::npos, true)
-  TEST_EQUAL(run.events.find("stage=rescore") == std::string::npos, true)
-  const WGateRows g = wGateRows(dir);
-  size_t rows_with_id = 0;
-  for (size_t i = 0; i < g.rows.size(); ++i) rows_with_id += g.at(i, "tracking_id").empty() ? 0 : 1;
-  TEST_EQUAL(rows_with_id, run.acq.ms3_cmds.size())   // every MS3 the plans sent was acquired
-}
-END_SECTION
-
-// x_ms1_plan reads the last MS1 row of any kind: the gate's last MS1 is the last MS1 row scan_results.tsv wrote, whatever
-// its role -- in this sweep run a Monitor scan, answered after the last plan's sweep was queued.
-// FAILS UNDER: the last MS1 restricted to surveys (it would stay on the last survey).
-START_SECTION(w_ms1_state_reads_monitor_rows)
-{
-  const std::string dir = freshLogDir("w17_monitor_ms1");
-  auto ms1 = loadTsvScans(ms1_cytc_tsv_path);
-  auto ms2 = loadTsvScans(ms2_cytc_fresh_tsv_path);
-  ABORT_IF(ms1.empty() || ms2.empty())
-  const std::string cfg = wSweepJson(dir, 1e-6);
-  std::string last_known;
-  AcqResult a;
-  {
-    FLASHIda ida(const_cast<char*>(cfg.c_str()));
-    a = runInterleaved(&ida, ms1, ms2, nullptr, 4000);
-    last_known = FLASHIdaTestAccess::lastMs1Id(ida);
-  }
-  ABORT_IF(a.monitor_cmds.empty())
-  const auto r = TSVFile::parse(dir + "/scan_results.tsv");
-  std::string last_row;
-  for (const auto& row : r.rows)
-    if (cell(r, row, "ms_level") == "1") last_row = cell(r, row, "tracking_id");
-  std::set<std::string> monitors;
-  for (const ScanCommand& c : a.monitor_cmds) monitors.insert(ScanCommandQueue::encode(c.scan_id));
-  TEST_EQUAL(last_known, last_row)
-  TEST_EQUAL(monitors.count(last_row), 1)   // non-vacuity: the last MS1 row is a Monitor scan
-}
-END_SECTION
-
-// MS3 exploration: W is computed for every CE variant, the target is decided once on its largest W, and every variant of
-// a sent target goes out.
-// FAILS UNDER: a sweep decided on one variant's W, or a sweep sent in part.
-START_SECTION(w17_sweep_max_w_one_verdict)
-{
-  const std::string dir = freshLogDir("w17_sweep");
-  const WRun run = runWCytc(wSweepJson(dir, 1e-6));
-  ABORT_IF(run.acq.ms3_cmds.empty())
-  const WGateRows g = wGateRows(dir);
-  std::map<std::string, std::vector<size_t>> by_target;
-  for (size_t i = 0; i < g.rows.size(); ++i)
-    by_target[g.at(i, "parent_tracking_id") + "|" + g.at(i, "plan_ts") + "|" + g.at(i, "candidate")].push_back(i);
-  int sweeps = 0;
-  for (const auto& [key, idx] : by_target)
-  {
-    if (idx.size() < 2) continue;
-    ++sweeps;
-    TEST_EQUAL(idx.size(), 3)
-    double mx = -1.0;
-    for (size_t i : idx) mx = std::max(mx, g.num(i, "w"));
-    int with_id = 0;
-    for (size_t i : idx)
-    {
-      TEST_REAL_SIMILAR(g.num(i, "target_w"), mx)
-      TEST_EQUAL(g.at(i, "reason"), g.at(idx.front(), "reason"))
-      with_id += g.at(i, "tracking_id").empty() ? 0 : 1;
-    }
-    TEST_EQUAL(with_id == 0 || with_id == 3, true)
-    if (g.at(idx.front(), "reason") == "sent") TEST_EQUAL(with_id, 3)
-  }
-  TEST_EQUAL(sweeps > 0, true)
-}
-END_SECTION
-
-// A completed MS2 sweep's winner plans its MS3 through the same gate, its parent inputs from its own logged rows.
-// FAILS UNDER: the winner's MS3 sent ungated (no gate rows), or its parent inputs missing.
-START_SECTION(w17_sweep_winner_is_gated)
-{
-  const std::string dir = freshLogDir("w17_winner");
-  nlohmann::json j = nlohmann::json::parse(explorationConfig());
-  j["ms_settings"]["ms3"] = {{"analyzer", "Orbitrap"}, {"activation", "CID"}, {"collision_energy", 35}, {"resolution", 120000}};
-  j["identification"]["characterization"] = {{"mode", "fragments"}, {"max_targets", 3},
-                                             {"yield_gate", {{"model", "w"}, {"threshold", 1e-6}}}};
-  j["runtime"] = {{"log_dir", dir}};
-  const WRun run = runWCytc(j.dump());
-  const WGateRows g = wGateRows(dir);
-  int winner_rows = 0;
-  for (size_t i = 0; i < g.rows.size(); ++i)
-  {
-    if (g.at(i, "parent_path") != "sweep_winner") continue;
-    ++winner_rows;
-    TEST_EQUAL(g.at(i, "failed_input").empty(), true)      // the winner's own rows gave every parent input
-    TEST_EQUAL(std::isnan(g.num(i, "in_id_score")), false)
-  }
-  TEST_EQUAL(winner_rows > 0, true)
-}
-END_SECTION
-
-// A candidate whose inputs cannot be filled is discarded (failed) and the run goes on: with no MS1 known at its plan,
-// x_ms1_plan is missing, every candidate fails, no MS3 is sent, and every later command still comes (the drive ends on
-// idle surveys).
-// FAILS UNDER: a failed candidate sent, or the acquisition stalling after it.
-START_SECTION(w17_failed_input_discards_and_continues)
-{
-  const std::string dir = freshLogDir("w17_failed");
-  auto ms1 = loadTsvScans(ms1_cytc_tsv_path);
-  auto ms2 = loadTsvScans(ms2_cytc_fresh_tsv_path);
-  ABORT_IF(ms1.empty() || ms2.empty())
-  const std::string cfg = wCytcJson(dir, 1e-6);
-  AcqResult a;
-  {
-    FLASHIda ida(const_cast<char*>(cfg.c_str()));
-    a = wDriveWithHooks(ida, ms1, ms2[0], nullptr, [&ida]() { FLASHIdaTestAccess::forgetLastMs1(ida); });
-  }
-  TEST_EQUAL(a.ms2_cmds.empty(), false)
-  TEST_EQUAL(a.ms3_cmds.size(), 0)
-  const WGateRows g = wGateRows(dir);
-  ABORT_IF(g.rows.empty())
-  for (size_t i = 0; i < g.rows.size(); ++i)
-  {
-    TEST_EQUAL(g.at(i, "reason"), "failed")
-    TEST_EQUAL(g.at(i, "failed_input"), "x_ms1_plan")
-    TEST_EQUAL(g.at(i, "w").empty(), true)
-  }
-  // The drive ran to its idle end: the last commands are idle surveys (MS1, priority 3).
-  ABORT_IF(a.all_cmds.empty())
-  TEST_EQUAL(a.all_cmds.back().msn_level, 1)
-  TEST_EQUAL(a.all_cmds.back().priority, 3)
-}
-END_SECTION
-
-// A gate that refuses every candidate never holds the instrument: every GetNextScanCommand returns, no MS3 is sent, and
-// the drive ends on idle surveys.
-// FAILS UNDER: a drain that blocks or returns nothing once the MS3 are refused.
-START_SECTION(w17_all_discarded_queue_never_blocks)
-{
-  const std::string dir = freshLogDir("w17_refuse_all");
-  const WRun run = runWCytc(wCytcJson(dir, 0.999999));
-  TEST_EQUAL(run.acq.ms2_cmds.empty(), false)
-  TEST_EQUAL(run.acq.ms3_cmds.size(), 0)
-  ABORT_IF(run.acq.all_cmds.empty())
-  TEST_EQUAL(run.acq.all_cmds.back().msn_level, 1)
-  TEST_EQUAL(run.acq.all_cmds.back().priority, 3)
-  const WGateRows g = wGateRows(dir);
-  ABORT_IF(g.rows.empty())
-  for (size_t i = 0; i < g.rows.size(); ++i) TEST_EQUAL(g.at(i, "decision"), "discard")
-}
-END_SECTION
-
-// Shadow mode (apply false): everything is computed and logged as decided, the MS3 are sent as without the gate.
-// FAILS UNDER: a shadow run that refuses an MS3, or logs nothing.
-START_SECTION(w17_shadow_mode_sends_ungated)
-{
-  const std::string shadow_dir = freshLogDir("w17_shadow");
-  const std::string plain_dir = freshLogDir("w17_shadow_plain");
-  const WRun shadow = runWCytc(wCytcJson(shadow_dir, 0.999999, /*apply=*/false));
-  const WRun plain = runWCytc(wCytcJson(plain_dir, 0.999999, true, /*gated=*/false));
-  ABORT_IF(plain.acq.ms3_cmds.empty())
-  TEST_EQUAL(wMs3Shape(shadow.acq) == wMs3Shape(plain.acq), true)
-  const WGateRows g = wGateRows(shadow_dir);
-  ABORT_IF(g.rows.empty())
-  int sent = 0;
-  for (size_t i = 0; i < g.rows.size(); ++i)
-  {
-    TEST_EQUAL(g.at(i, "applied"), "0")
-    TEST_EQUAL(g.at(i, "decision"), "discard")   // what the gate would have done at 0.999999
-    sent += g.at(i, "tracking_id").empty() ? 0 : 1;
-  }
-  TEST_EQUAL(sent, static_cast<int>(shadow.acq.ms3_cmds.size()))
-  TEST_EQUAL(wGateRows(plain_dir).rows.empty(), true)   // no gate, no rows
-}
-END_SECTION
-
-// The MS1 buffer holds every MS1 the engine resolved, with its kind: surveys and Monitor scans, never an AGC pre-scan; a
-// plan selects the surveys of its parent's survey kind.
-// FAILS UNDER: an MS1 role missing from the buffer, or a plan reading a Monitor scan as a survey.
-START_SECTION(w17_buffer_fed_by_every_ms1_role)
-{
-  const std::string dir = freshLogDir("w17_buffer_roles");
-  auto ms1 = loadTsvScans(ms1_cytc_tsv_path);
-  auto ms2 = loadTsvScans(ms2_cytc_fresh_tsv_path);
-  ABORT_IF(ms1.empty() || ms2.empty())
-  const std::string cfg = wSweepJson(dir, 1e-6);
-  std::vector<std::string> kinds;
-  AcqResult a;
-  {
-    FLASHIda ida(const_cast<char*>(cfg.c_str()));
-    a = runInterleaved(&ida, ms1, ms2, nullptr, 4000);
-    kinds = FLASHIdaTestAccess::ms1BufferKinds(ida);
-  }
-  ABORT_IF(a.monitor_cmds.empty())
-  TEST_EQUAL(std::count(kinds.begin(), kinds.end(), std::string("survey")) > 0, true)
-  TEST_EQUAL(std::count(kinds.begin(), kinds.end(), std::string("monitor")) > 0, true)
-  TEST_EQUAL(std::count(kinds.begin(), kinds.end(), std::string("agc")), 0)
-  const WGateRows g = wGateRows(dir);
-  ABORT_IF(g.rows.empty())
-  for (size_t i = 0; i < g.rows.size(); ++i)
-  {
-    TEST_EQUAL(g.at(i, "buffer_kind_from"), "parent survey")
-    TEST_EQUAL(g.num(i, "buffer_surveys") >= 1, true)
-  }
-}
-END_SECTION
-
-// The 180 s horizon on the engine's clock (EngineClock, advanced by the test between two surveys): a survey resolved
-// more than 180 s before the plan is not in its buffer, one within 180 s is; pk3_since_last is in seconds.
-// FAILS UNDER: a horizon not applied, or one on another clock than the surveys' resolve_ts.
-START_SECTION(w17_clock_seam_horizon)
-{
-  auto ms1 = loadTsvScans(ms1_cytc_tsv_path);
-  auto ms2 = loadTsvScans(ms2_cytc_fresh_tsv_path);
-  ABORT_IF(ms1.size() < 2 || ms2.empty())
-  for (const int64_t gap : {181000, 170000})
-  {
-    const std::string dir = freshLogDir(gap > 180000 ? "w17_clock_181" : "w17_clock_170");
-    const std::string cfg = wCytcJson(dir, 1e-6);
-    std::vector<std::string> surveys;
-    {
-      FLASHIda ida(const_cast<char*>(cfg.c_str()));
-      const std::vector<ScanData> two(ms1.begin(), ms1.begin() + 2);
-      const AcqResult a = wDriveWithHooks(ida, two, ms2[0], [gap](int i) { if (i == 1) EngineClock::advanceForTest(gap); }, nullptr);
-      for (const ScanCommand& c : a.ms1_cmds) surveys.push_back(ScanCommandQueue::encode(c.scan_id));
-    }
-    EngineClock::resetForTest();
-    ABORT_IF(surveys.size() < 2)
-    const WGateRows g = wGateRows(dir);
-    int second = 0;
-    for (size_t i = 0; i < g.rows.size(); ++i)
-    {
-      if (g.at(i, "survey_tracking_id") != surveys[1]) continue;
-      ++second;
-      TEST_EQUAL(g.num(i, "buffer_surveys"), gap > 180000 ? 1.0 : 2.0)
-      TEST_EQUAL(g.num(i, "pk3_since_last") < 60.0, true)   // seconds, not milliseconds
-    }
-    TEST_EQUAL(second > 0, true)
-  }
-}
-END_SECTION
-
 // ===== The Window scan (ADR-0071) ===================================================================================
 
 // Every identified 'R' buys one Window scan per window: a full MS1 at priority 0 whose range is that 'R''s commanded
@@ -5887,7 +5384,7 @@ START_SECTION(proteins_list_gates_only_the_characterization_ms3)
         << ">sp|TESTOTH|OTHER_TEST unrelated\nMTTYDRNRNAITTGSRVMVSGTGHTGKILSIDTEGLTAEQIRRGKTVVVEGCEEKLAPLDLIRLGMN\n";
   }
   auto cfg = [&fasta](const std::string& dir, const std::string& entry) {
-    nlohmann::json j = nlohmann::json::parse(wCytcJson(dir, 0.5, true, false));
+    nlohmann::json j = nlohmann::json::parse(wCytcJson(dir));
     j["identification"]["reference"] = nlohmann::json::object({{"fasta", fasta}});
     if (!entry.empty()) j["identification"]["characterization"]["proteins"] = nlohmann::json::array({entry});
     return j.dump();
@@ -5943,6 +5440,245 @@ START_SECTION(proteins_list_gates_only_the_characterization_ms3)
     refusal = e.what();
   }
   TEST_EQUAL(refusal.find("identification.characterization.proteins entry 'TESTCYX'") != std::string::npos, true)
+}
+END_SECTION
+
+// ===== The MS3 send gate (ADR-0082) ===================================================================================
+
+// The drain refuses a gated MS3 below its threshold and takes the next head in the same call: the first decision of the
+// cytC drive is refused (W 0.1 against 0.5), every later one sent (W 0.9). The refused MS3 never leaves the queue to the
+// instrument; its ms3_gate.tsv row carries the id it was planned with; one [MS3-W] line names it; the analysis thread
+// forgets its precursor id. Every MS3 that went out was decided by the gate and carries the W_live that sent it.
+START_SECTION(send_gate_refusal_takes_the_next_head)
+{
+  const std::string dir = freshLogDir("send_gate_refusal");
+  const WRun r = runSendGateCytc(sendGateCytcJson(dir, {0.5, 0.5, 0.5}, false),
+                                 [](int n, int) { return n == 0 ? 0.1 : 0.9; });
+  const WGateRows g = wGateRows(dir);
+  TEST_EQUAL(g.rows.size() >= 2, true)   // non-vacuity: a refusal and a send
+  ABORT_IF(g.rows.size() < 2)
+  TEST_EQUAL(g.at(0, "decision"), "below_threshold")
+  TEST_EQUAL(g.at(0, "unit_kind"), "precursor")
+  TEST_EQUAL(g.num(0, "sent_before"), 0.0)
+  TEST_REAL_SIMILAR(g.num(0, "threshold"), 0.5)
+  TEST_REAL_SIMILAR(g.num(0, "w_live"), 0.1)
+  const std::string refused_id = g.at(0, "tracking_id");
+  const std::set<std::string> sent = idsOf(r.acq.ms3_cmds);
+  TEST_EQUAL(idsOf(r.acq.all_cmds).count(refused_id), 0)   // never sent
+  int sent_rows = 0, other = 0;
+  for (size_t i = 1; i < g.rows.size(); ++i)
+  {
+    if (g.at(i, "decision") == "sent")
+    {
+      ++sent_rows;
+      TEST_EQUAL(sent.count(g.at(i, "tracking_id")), 1)
+    }
+    else if (g.at(i, "decision") != "max_sent_reached")
+      ++other;
+  }
+  TEST_EQUAL(other, 0)
+  TEST_EQUAL(sent_rows, static_cast<int>(sent.size()))   // every MS3 that went out was the gate's
+  TEST_EQUAL(sent_rows > 0, true)
+  // The refusal's event, once.
+  TEST_EQUAL(r.events.find("[MS3-W] id=" + refused_id + " ") != std::string::npos, true)
+  TEST_EQUAL(r.events.find("reason=below_threshold") != std::string::npos, true)
+  // scan_commands.tsv: the W_live that sent each MS3.
+  const auto cmds = TSVFile::parse(dir + "/scan_commands.tsv");
+  int ms3_rows = 0, w_off = 0;
+  for (const auto& row : cmds.rows)
+  {
+    if (cell(cmds, row, "ms_level") != "3") continue;
+    ++ms3_rows;
+    if (cell(cmds, row, "witness_probability") != "0.900000") ++w_off;
+  }
+  TEST_EQUAL(ms3_rows, static_cast<int>(sent.size()))
+  TEST_EQUAL(w_off, 0)
+}
+END_SECTION
+
+// The analysis thread takes an ungoverned refusal: the refused id loses its precursor id. Checked on the engine itself.
+START_SECTION(send_gate_ungoverned_refusal_is_forgotten)
+{
+  const std::string dir = freshLogDir("send_gate_forgotten");
+  std::vector<int> pids;
+  std::string refused;
+  const WRun r = runSendGateCytc(sendGateCytcJson(dir, {0.5, 0.5, 0.5}, false), [](int n, int) { return n == 0 ? 0.1 : 0.9; },
+                                 [&](FLASHIda& ida) {
+                                   const WGateRows g = wGateRows(dir);
+                                   if (g.rows.empty()) return;
+                                   refused = g.at(0, "tracking_id");
+                                   pids.push_back(FLASHIdaTestAccess::precursorIdFor(ida, FLASHIdaTestAccess::queue(ida).decode(refused)));
+                                   for (size_t i = 1; i < g.rows.size(); ++i)
+                                     if (g.at(i, "decision") == "sent")
+                                       pids.push_back(FLASHIdaTestAccess::precursorIdFor(ida, FLASHIdaTestAccess::queue(ida).decode(g.at(i, "tracking_id"))));
+                                 });
+  TEST_EQUAL(pids.size() >= 2, true)
+  ABORT_IF(pids.size() < 2)
+  TEST_EQUAL(pids[0], 0)                // the refused MS3's precursor id was forgotten
+  TEST_EQUAL(pids[1] > 0, true)         // a sent MS3 keeps its own
+  TEST_EQUAL(r.events.find("[MS3-W-INVARIANT]"), std::string::npos)
+}
+END_SECTION
+
+// The list counts per unit (without per_proteoform, a precursor id) and stops at its length: at [0.0] every unit sends
+// one MS3, and every later MS3 of that unit is refused as max_sent_reached.
+START_SECTION(send_gate_list_stops_at_its_length)
+{
+  const std::string dir = freshLogDir("send_gate_list");
+  const WRun r = runSendGateCytc(sendGateCytcJson(dir, {0.0}, false), [](int, int) { return 0.5; });
+  const WGateRows g = wGateRows(dir);
+  TEST_EQUAL(g.rows.empty(), false)
+  std::map<std::string, int> sent_by_unit;
+  int max_rows = 0, wrong = 0;
+  for (size_t i = 0; i < g.rows.size(); ++i)
+  {
+    const std::string d = g.at(i, "decision");
+    TEST_EQUAL(g.at(i, "list_length"), "1")
+    if (d == "sent")
+    {
+      ++sent_by_unit[g.at(i, "unit")];
+      if (g.num(i, "sent_before") != 0.0) ++wrong;
+    }
+    else if (d == "max_sent_reached")
+    {
+      ++max_rows;
+      if (g.num(i, "sent_before") < 1.0) ++wrong;
+    }
+    else
+      ++wrong;
+  }
+  for (const auto& [unit, n] : sent_by_unit) TEST_EQUAL(n, 1)
+  TEST_EQUAL(wrong, 0)
+  TEST_EQUAL(max_rows > 0, true)   // non-vacuity: a unit planned more MS3 than its list
+  TEST_EQUAL(static_cast<int>(r.acq.ms3_cmds.size()), static_cast<int>(sent_by_unit.size()))
+  TEST_EQUAL(r.events.find("reason=max_sent_reached") != std::string::npos, true)
+}
+END_SECTION
+
+// Governed (per_proteoform), the unit is the proteoform's registry entry, and a refused MS3 goes the way of an expired
+// one: at W 0.1 against 0.5 nothing is sent, every row names the proteoform, every refused id loses its precursor id
+// once the analysis thread took the expiry inbox, and nothing breaks the registry's invariants.
+START_SECTION(send_gate_governed_refusal_gives_back)
+{
+  const std::string dir = freshLogDir("send_gate_governed");
+  std::vector<int> pids;
+  const WRun r = runSendGateCytc(sendGateCytcJson(dir, {0.5, 0.5, 0.5}, true), [](int, int) { return 0.1; },
+                                 [&](FLASHIda& ida) {
+                                   const WGateRows g = wGateRows(dir);
+                                   for (size_t i = 0; i < g.rows.size(); ++i)
+                                     pids.push_back(FLASHIdaTestAccess::precursorIdFor(ida, FLASHIdaTestAccess::queue(ida).decode(g.at(i, "tracking_id"))));
+                                 });
+  const WGateRows g = wGateRows(dir);
+  TEST_EQUAL(g.rows.empty(), false)
+  int wrong = 0;
+  for (size_t i = 0; i < g.rows.size(); ++i)
+    if (g.at(i, "decision") != "below_threshold" || g.at(i, "unit_kind") != "proteoform") ++wrong;
+  TEST_EQUAL(wrong, 0)
+  TEST_EQUAL(r.acq.ms3_cmds.size(), 0)
+  int kept = 0;
+  for (int pid : pids) kept += pid != 0 ? 1 : 0;
+  TEST_EQUAL(kept, 0)
+  TEST_EQUAL(r.events.find("unit=proteoform:") != std::string::npos, true)
+  TEST_EQUAL(r.events.find("[MS3-REPLAN-INVARIANT]"), std::string::npos)
+}
+END_SECTION
+
+// A CE sweep is one unit (d.6): decided at the first variant the drain takes. The first sweep's head is refused (W 0.1):
+// none of its variants is decided again or sent. The second's head is sent (W 0.9): every later variant follows at W 0.0
+// (decided_by_sweep_head), and the sweep counts once against the list. Ungoverned, the refused sweep reaches the analysis
+// thread through the refusal inbox and its Exploration group is dropped: no group is left once the drive is done.
+START_SECTION(send_gate_sweep_is_one_unit)
+{
+  const std::string dir = freshLogDir("send_gate_sweep");
+  int groups_end = -1;
+  bool active_end = true;
+  const WRun r = runSendGateCytc(sendGateCytcJson(dir, {0.5, 0.5, 0.5}, false, true),
+                                 [](int n, int) { return n == 0 ? 0.1 : (n == 1 ? 0.9 : 0.0); },
+                                 [&](FLASHIda& ida) {
+                                   groups_end = FLASHIdaTestAccess::explorationActiveGroupCount(ida);
+                                   active_end = FLASHIdaTestAccess::explorationActive(ida);
+                                 });
+  const WGateRows g = wGateRows(dir);
+  TEST_EQUAL(g.rows.size() >= 3, true)
+  ABORT_IF(g.rows.size() < 3)
+  std::map<std::string, std::vector<size_t>> by_group;
+  for (size_t i = 0; i < g.rows.size(); ++i) by_group[g.at(i, "sweep_group")].push_back(i);
+  const std::set<std::string> sent = idsOf(r.acq.ms3_cmds);
+  int refused_heads = 0, sent_heads = 0, followers = 0, wrong = 0;
+  for (const auto& [group, rows] : by_group)
+  {
+    if (group == "0") ++wrong;   // every gated MS3 of this method is a sweep variant
+    const std::string head = g.at(rows.front(), "decision");
+    if (head == "below_threshold")
+    {
+      ++refused_heads;
+      if (rows.size() != 1) ++wrong;   // its variants left with it, undecided
+    }
+    else if (head == "sent")
+    {
+      ++sent_heads;
+      for (size_t k = 1; k < rows.size(); ++k)
+      {
+        ++followers;
+        if (g.at(rows[k], "decision") != "decided_by_sweep_head" || sent.count(g.at(rows[k], "tracking_id")) == 0) ++wrong;
+        if (g.at(rows[k], "sent_before") != g.at(rows.front(), "sent_before")) ++wrong;
+      }
+    }
+  }
+  TEST_EQUAL(wrong, 0)
+  TEST_EQUAL(refused_heads > 0, true)
+  TEST_EQUAL(sent_heads > 0, true)
+  TEST_EQUAL(followers > 0, true)
+  TEST_EQUAL(groups_end, 0)          // the refused sweeps were dropped, the sent ones completed
+  TEST_EQUAL(active_end, false)
+  TEST_EQUAL(r.events.find("[MS3-W-INVARIANT]"), std::string::npos)
+}
+END_SECTION
+
+// The drain decides a gated MS3 while analysis_mutex_ is held (ADR-0025, ADR-0082 d.3): the gate's state sits behind its
+// own leaf mutex, so the drain neither waits on a deconvolution nor takes the analysis lock to decide, and it writes the
+// decision's ms3_gate.tsv row itself.
+START_SECTION(send_gate_decides_while_analysis_mutex_held)
+{
+  auto ms1 = loadTsvScans(ms1_cytc_tsv_path);
+  auto ms2 = loadTsvScans(ms2_cytc_fresh_tsv_path);
+  ABORT_IF(ms1.empty() || ms2.empty())
+  const std::string dir = freshLogDir("send_gate_drain_held");
+  const std::string cfg = sendGateCytcJson(dir, {0.5, 0.5, 0.5}, false);
+  EventCapture cap;
+  FLASHIda ida(const_cast<char*>(cfg.c_str()));
+  ABORT_IF(FLASHIdaTestAccess::sendGate(ida) == nullptr)
+  FLASHIdaTestAccess::setGateW(*FLASHIdaTestAccess::sendGate(ida), [](int, double) { return 0.9; });
+  // The surveys, their MS2s left waiting; then MS2 answers until a gated MS3 is queued.
+  const AcqResult acq = runInterleaved(&ida, ms1, {});
+  ABORT_IF(acq.ms2_cmds.empty())
+  for (const ScanCommand& c : acq.ms2_cmds)
+  {
+    feedMs2(ida, c, ms2[0]);
+    ida.waitForSearchIdle();
+    if (FLASHIdaTestAccess::gatePlanCount(FLASHIdaTestAccess::queue(ida)) > 0) break;
+  }
+  TEST_EQUAL(FLASHIdaTestAccess::gatePlanCount(FLASHIdaTestAccess::queue(ida)) > 0, true)
+  ABORT_IF(FLASHIdaTestAccess::gatePlanCount(FLASHIdaTestAccess::queue(ida)) == 0)
+
+  std::unique_lock<std::mutex> lk(FLASHIdaTestAccess::analysisMutex(ida));
+  ScanCommand got{};
+  std::future<int> fut = std::async(std::launch::async, [&ida, &got]() { return ida.getNextScanCommand(got); });
+  const std::future_status st = fut.wait_for(std::chrono::seconds(10));
+  lk.unlock();   // before touching the future (see drain_completes_while_analysis_mutex_held)
+  const int rc = fut.get();
+  TEST_EQUAL(st == std::future_status::ready, true)
+  TEST_EQUAL(rc, 1)
+  TEST_EQUAL(got.msn_level, 3)
+  TEST_REAL_SIMILAR(got.witness_probability, 0.9)
+  const WGateRows g = wGateRows(dir);
+  TEST_EQUAL(g.rows.empty(), false)
+  ABORT_IF(g.rows.empty())
+  TEST_EQUAL(g.at(g.rows.size() - 1, "tracking_id"), ScanCommandQueue::encode(got.scan_id))
+  TEST_EQUAL(g.at(g.rows.size() - 1, "decision"), "sent")
+  TEST_EQUAL(g.num(g.rows.size() - 1, "eval_us") >= 0.0, true)   // logged, never enforced
+  std::cout << "[SEND-GATE-PIN] decided while held: " << (st == std::future_status::ready ? 1 : 0) << ", eval_us "
+            << g.at(g.rows.size() - 1, "eval_us") << std::endl;
 }
 END_SECTION
 

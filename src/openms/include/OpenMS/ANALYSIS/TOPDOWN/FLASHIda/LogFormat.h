@@ -11,6 +11,7 @@
 #include <OpenMS/config.h>
 
 #include <string>
+#include <utility>
 
 namespace OpenMS
 {
@@ -52,5 +53,10 @@ namespace OpenMS
 
   /// The cells of @p cmd exactly as scan_commands.tsv prints them.
   OPENMS_DLLAPI ScanCommandCells scanCommandCells(const ScanCommand& cmd);
+
+  /// The fragment ion an MS3's scan_description names after its last '@' (("y", 39) for "...@12y39"); ("", 0) for
+  /// any other command or an MS3 whose target is a raw mass. The one parser IdaLogger's ion columns and the W gate's
+  /// inputs share.
+  OPENMS_DLLAPI std::pair<std::string, int> ms3IonOf(const ScanCommand& cmd);
 
 } // namespace OpenMS

@@ -581,8 +581,9 @@ namespace
   /// comments stripped. The enclosing function is the last `FLASHIda::name(` definition opened at column 2.
   std::multiset<std::string> pushSites(const std::string& source)
   {
-    static const std::vector<std::string> calls = {"stampAndPush_(", "queue_.push(", "queue_.pushAndDequeue(", "queue_.replacePlan(",
-                                                   "queue_.registerAdjustable(", "queue_.replaceMs3Plan(", "queue_.registerRescue("};
+    static const std::vector<std::string> calls = {"stampAndPush_(", "stampAndPushAll_(", "queue_.push(", "queue_.pushAll(",
+                                                   "queue_.pushAndDequeue(", "queue_.replacePlan(", "queue_.registerAdjustable(",
+                                                   "queue_.replaceMs3Plan(", "queue_.registerRescue("};
     std::multiset<std::string> sites;
     std::istringstream in(source);
     std::string line, fn;
@@ -1400,16 +1401,17 @@ START_SECTION(push_site_inventory)
   const std::multiset<std::string> expected = {
     // the survey's plan, in one call
     "runSurveyMS1_ | const ReplanResult replan = queue_.replacePlan(faims_cv, std::move(units), adjust, replace_remainder_of);",
-    // ADR-0066: a proteoform's governed MS3 plan, in one call (per_proteoform on; the stampAndPush_ rows below are the off branch)
+    // ADR-0066: a proteoform's governed MS3 plan, in one call (per_proteoform on; the stampAndPushAll_ rows below are the off branch)
     "pushGovernedMs3_ | const Ms3ReplanResult r = queue_.replaceMs3Plan(gov.key, std::move(gov.items), gov.snapshot_generation, max_targets);",
-    // the five permanent sites
-    "refineRoundClose_ | stampAndPush_(c, precursor_id);",                  // refine re-dispatch
+    // the permanent sites. ADR-0082 d.6: an ungoverned MS3 plan (and every other command list a return hands back) is
+    // pushed in one queue hold (stampAndPushAll_), so the send gate's drain sees a CE sweep whole
+    "refineRoundClose_ | stampAndPushAll_(next.commands, precursor_id);",                 // refine re-dispatch
     // ADR-0062: the two MS2 tails a search worker's apply also runs (inline when nothing is searched)
-    "finishVariantMS2_ | stampAndPush_(c, precursor_id);",                  // exploration MS2 return
-    "processScan | stampAndPush_(ident, cons.winner_precursor_id);",        // bought R
-    "finishRegularMS2_ | stampAndPush_(c, precursor_id);",                  // MS3 targeting
-    "finishRegularMS2_ | stampAndPush_(c, precursor_id);",                  // quantification MS3 (ADR-0064), permanent
-    "processScan | stampAndPush_(c, precursor_id);",                        // exploration MS3 return
+    "finishVariantMS2_ | stampAndPushAll_(expl_result.commands, precursor_id);",          // exploration MS2 return
+    "processScan | stampAndPush_(ident, cons.winner_precursor_id);",                      // bought R
+    "finishRegularMS2_ | stampAndPushAll_(ms3_targeting.commands, precursor_id);",        // MS3 targeting
+    "finishRegularMS2_ | stampAndPush_(c, precursor_id);",                                // quantification MS3 (ADR-0064), permanent
+    "processScan | stampAndPushAll_(expl_result.commands, precursor_id);",                // exploration MS3 return
     // ADR-0068: the rescue scan an identification that fell short buys, permanent, registered so a close-out withdraws it
     "finishRegularMS2_ | stampAndPush_(rescue, precursor_id);",
     "finishRegularMS2_ | queue_.registerRescue(rescue.scan_id, nominal);",

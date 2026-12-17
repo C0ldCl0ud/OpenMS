@@ -41,7 +41,7 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/LogCell.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/LogFormat.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/MS3FragmentMatcher.h>
-#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3YieldModel.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3WitnessModel.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanCommandQueue.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanRole.h>
 
@@ -123,10 +123,6 @@ namespace OpenMS
                              // than parent_tracking_id, the lineage) and the purity of its window on that survey.
                              // Empty on every row no survey decided. Same gap as above, for the same reason.
                              << "decision_survey_id\tisolation_purity\t"
-                             // ADR-0069: the predicted bond yield E an MS3's yield gate admitted it at; -1 on every
-                             // row no yield gate tested (MS1, MS2, an MS3 with its gate off or no ion index). Same
-                             // gap as above, for the same reason.
-                             << "predicted_bond_yield\t"
                              // ADR-0076: the witness probability W an MS3's `model: w` yield gate last decided it
                              // at, carried on the command (ScanCommand::witness_probability); -1 on every row no W
                              // gate scored. Same gap as above, for the same reason.
@@ -251,7 +247,7 @@ namespace OpenMS
                                    // whether the Precursor was closed out, and the precursor mass the Extender inferred.
                                    << "protein\traw_score\tflash_extender_score\tclosed_out\tinferred_precursor_mass\t"
                                    // ADR-0064, APPENDED: what the identification bought at MS3 for quantification
-                                   // (none | bought | no_cysteine | no_labelled_fragment | yield_refused).
+                                   // (none | bought | no_cysteine | no_labelled_fragment).
                                    << "quant_ms3\t"
                                    // ADR-0074, APPENDED: the annotator's bond coverage and explained signal of the row's PrSM,
                                    // both fractions. -1 = none.
@@ -285,22 +281,14 @@ namespace OpenMS
     }
     if (!dir.empty())
     {
-      // ADR-0079: the W gate's stream. Opened in every run, so a method without a W gate writes its header only.
+      // ADR-0082: the send gate's stream, one row per decision at an MS3's dequeue. Opened in every run, so a method without
+      // a yield gate writes its header only.
       ms3_gate_stream_.open(dir + kMs3GateName, std::ios::app);
       if (ms3_gate_stream_.is_open())
       {
-        ms3_gate_stream_ << "parent_tracking_id\tcandidate\tvariant\ttracking_id\tparent_path\tsurvey_tracking_id\t"
-                         << "plan_ts\teval_us\tn_candidates\tmax_targets\tgate_version\tmodel_sha8\tthreshold\tapplied\t"
-                         << "planner_rank\tw_rank\ttarget_w\tw\tdecision\treason\tfailed_input\tin_sent\troom_before\t"
-                         // The candidate's command, as scan_commands.tsv would print it (LogFormat.h).
-                         << "mono_mass\tcharge\tprecursor_mz\tisolation_width\tqscore\tcharge_cos\tcharge_snr\tiso_cos\tsnr\t"
-                         << "charge_score\tactivation\tcollision_energy\tppm_error\tprecursor_intensity\tpeakgroup_intensity\t"
-                         << "ion_type\tion_index\tms3_proteoform\tscan_description\tfirst_mass\tlast_mass";
-        for (int i = 0; i < kW17InputCount; ++i) ms3_gate_stream_ << "\tin_" << w17InputName(i);
-        for (int i = 30; i < kW17InputCount; ++i) ms3_gate_stream_ << "\t" << w17InputName(i);
-        ms3_gate_stream_ << "\tbuffer_kind_from\tscan_range_lo\tscan_range_hi\tbuffer_surveys\tbuffer_first_resolve_ts\t"
-                         << "buffer_last_resolve_ts\tbuffer_last_survey_id\tbuffer_centroids\tlast_ms1_tracking_id\t"
-                         << "last_ms1_resolve_ts\tn_uncovered\tuncovered_bonds\tcovered_bonds\n";
+        const std::vector<std::string> cols = ms3GateColumns();
+        for (size_t i = 0; i < cols.size(); ++i) ms3_gate_stream_ << (i > 0 ? "\t" : "") << cols[i];
+        ms3_gate_stream_ << "\n";
         ms3_gate_stream_.flush();
       }
       // ADR-0080: the SPS pool's stream. Opened in every run, so a method without a quantification MS3 writes its
@@ -309,7 +297,7 @@ namespace OpenMS
       if (quant_ms3_stream_.is_open())
       {
         quant_ms3_stream_ << "parent_tracking_id\tprecursor_id\ttracking_id\twindow\tion_type\tion_index\tcharge\tmz\t"
-                          << "width\tms2_intensity\twindow_snr\tcys_positions\tpredicted_bond_yield\tstatus\n";
+                          << "width\tms2_intensity\twindow_snr\tcys_positions\tstatus\n";
         quant_ms3_stream_.flush();
       }
     }
@@ -464,38 +452,14 @@ namespace OpenMS
     const ScanCommandCells cells = scanCommandCells(cmd);
 
     std::string parent_id(cmd.parent_scan_id);
-    // The MS3's target ion, parsed off its scan_description by the one parser the yield model shares (Ms3YieldModel.h),
-    // so the row's ion_index is the L the yield gate decided with.
+    // The MS3's target ion, parsed off its scan_description by the one parser the W gate's inputs share (LogFormat.h).
     const std::pair<std::string, int> ion = ms3IonOf(cmd);
     const std::string& ion_type = ion.first;
     const int ion_index = ion.second;
 
-    // ADR-0069: predicted_bond_yield. Recomputed from this command's own logged values by the function the planner
-    // decided with (yieldInputsOf(ms3) == yieldInputsOf(ms_ctx, scores, ion): FLASHIda_Ms3YieldModel_test), under the
-    // gate of the MS3's kind -- 'Q' the quantification gate, any other MS3 the characterization gate. -1 on every row
-    // no yield gate tested: not an MS3, its gate unset or on model w (ADR-0076: W decides, never E), or a target with
-    // no ion index.
-    std::string predicted_bond_yield = "-1";
-    if (cmd.msn_level == 3)
-    {
-      const std::optional<ScanRole> role = roleOf(cmd);
-      const std::optional<YieldGateConfig>& yg = (role && *role == ScanRole::Quantification)
-                                                     ? config_.quantification().ms3_yield_gate
-                                                     : config_.characterization().yield_gate;
-      if (yg && yg->model == YieldModel::BondYield)
-      {
-        const YieldPrediction pred = predictBondYield(yg->coefficients, yieldInputsOf(cmd));
-        if (pred.tested)
-        {
-          std::ostringstream os;
-          os << std::fixed << std::setprecision(4) << pred.e;
-          predicted_bond_yield = os.str();
-        }
-      }
-    }
     // ADR-0076: witness_probability is the value the command carries -- the W its W gate last decided it at -- because
     // W cannot be recomputed from the row (its inputs include engine state at planning). A command no W gate scored
-    // keeps the -1.0 default and prints -1, like predicted_bond_yield. Own stream, so no precision leaks into the row.
+    // keeps the -1.0 default and prints -1. Own stream, so no precision leaks into the row.
     std::string witness_probability = "-1";
     if (cmd.witness_probability >= 0.0)
     {
@@ -572,7 +536,6 @@ namespace OpenMS
                          << cells.last_mass << "\t"
                          << quoteLogCell(decision_survey) << "\t"
                          << isolation_purity << "\t"
-                         << predicted_bond_yield << "\t"  // ADR-0069: E the yield gate admitted it at, else -1
                          << witness_probability << "\t"   // ADR-0076: W the W gate last decided it at, else -1
                          << cells.max_it << "\t"        // ADR-0072: the value sent (a multiplexed scan's share); 0 = unset
                          << cc_status << "\t"             // ADR-0078: the charge check, empty when it is off
@@ -1275,50 +1238,84 @@ namespace OpenMS
   }
 
 
-  void IdaLogger::writeMs3GateRows(const WitnessGate& gate)
+  namespace
   {
-    if (!ms3_gate_stream_.is_open() || gate.records.empty()) return;
-    std::lock_guard<std::mutex> lk(ms3_gate_mutex_);
-    const WitnessPlanContext& ctx = gate.ctx;
-    // Local streams for every value: nothing sticks to ms3_gate_stream_ (LogFormat.h's rule).
-    auto prec = [](double v, int digits) {
-      if (std::isnan(v)) return std::string("nan");
+    /// The column name of model input @p i: W8's input name without its "@send" (the eight peak features are read at
+    /// send; the name says so once, in the model's spec).
+    std::string ms3GateInputColumn(int i)
+    {
+      std::string n = w8InputName(i);
+      const size_t at = n.find("@send");
+      if (at != std::string::npos) n.erase(at);
+      return "in_" + n;
+    }
+
+    /// A float32 input as its shortest form that reads back to the same float (9 significant digits); "nan" when missing.
+    std::string formatF32(float v)
+    {
+      if (std::isnan(v)) return "nan";
+      std::ostringstream os;
+      os << std::setprecision(9) << static_cast<double>(v);
+      return os.str();
+    }
+
+    /// A 64-bit value at @p digits significant digits; "nan" when missing.
+    std::string formatDigits(double v, int digits)
+    {
+      if (std::isnan(v)) return "nan";
       std::ostringstream os;
       os << std::setprecision(digits) << v;
       return os.str();
-    };
-    auto optW = [&](double v) { return std::isnan(v) ? std::string() : prec(v, 17); };
-    auto bondList = [](const std::vector<int>& b) {
-      std::string out;
-      for (size_t i = 0; i < b.size(); ++i) out += (i ? ";" : "") + std::to_string(b[i]);
-      return out;
-    };
-    const std::string sha8 = gate.model != nullptr ? gate.model->sha8() : std::string();
-    for (const WitnessRecord& r : gate.records)
-    {
-      const ScanCommandCells cells = scanCommandCells(r.cmd);
-      ms3_gate_stream_ << quoteLogCell(ctx.parent_id) << "\t" << r.candidate << "\t" << r.variant << "\t"
-                       << quoteLogCell(r.tracking_id) << "\t" << ctx.parent_path << "\t" << quoteLogCell(ctx.survey_id) << "\t"
-                       << ctx.plan_ts << "\t" << gate.eval_us << "\t" << gate.candidates << "\t" << gate.max_targets << "\t"
-                       << 17 << "\t" << sha8 << "\t" << formatSig6(gate.threshold) << "\t" << (gate.apply ? 1 : 0) << "\t"
-                       << r.planner_rank << "\t" << r.w_rank << "\t" << optW(r.target_w) << "\t" << optW(r.w) << "\t"
-                       << r.decision << "\t" << r.reason << "\t" << r.failed_input << "\t" << r.in_sent << "\t" << r.room_before << "\t"
-                       << cells.mono_mass << "\t" << cells.charge << "\t" << cells.precursor_mz << "\t" << cells.isolation_width << "\t"
-                       << cells.qscore << "\t" << cells.charge_cos << "\t" << cells.charge_snr << "\t" << cells.iso_cos << "\t"
-                       << cells.snr << "\t" << cells.charge_score << "\t" << cells.activation << "\t" << cells.collision_energy << "\t"
-                       << cells.ppm_error << "\t" << cells.precursor_intensity << "\t" << cells.peakgroup_intensity << "\t"
-                       << r.ion_type << "\t" << r.ion_index << "\t" << r.ms3_proteoform << "\t" << quoteLogCell(r.cmd.scan_description)
-                       << "\t" << cells.first_mass << "\t" << cells.last_mass;
-      // The 38 inputs as passed to the trees (32-bit, 9 significant digits give each back exactly), then the eight
-      // peak features in 64 bits (17 digits).
-      for (int i = 0; i < kW17InputCount; ++i) ms3_gate_stream_ << "\t" << prec(static_cast<double>(r.x[static_cast<size_t>(i)]), 9);
-      for (size_t k = 0; k < 8; ++k) ms3_gate_stream_ << "\t" << prec(ctx.pk3[k], 17);
-      ms3_gate_stream_ << "\t" << ctx.buffer_kind_from << "\t" << formatSig6(ctx.scan_range_lo) << "\t" << formatSig6(ctx.scan_range_hi)
-                       << "\t" << ctx.buffer_surveys << "\t" << ctx.buffer_first_resolve_ts << "\t" << ctx.buffer_last_resolve_ts << "\t"
-                       << quoteLogCell(ctx.buffer_last_survey_id) << "\t" << ctx.buffer_centroids << "\t" << quoteLogCell(ctx.last_ms1_id)
-                       << "\t" << ctx.last_ms1_ts << "\t" << r.bonds.n_uncovered << "\t" << bondList(r.bonds.uncovered) << "\t"
-                       << bondList(r.bonds.covered) << "\n";
     }
+  } // namespace
+
+  std::vector<std::string> IdaLogger::ms3GateColumns()
+  {
+    std::vector<std::string> c = {"tracking_id", "parent_tracking_id", "precursor_id", "unit_kind", "unit", "sweep_group", "variant",
+                                  "plan_ts", "send_ts", "eval_us", "sent_before", "threshold", "list_length", "w_static", "d",
+                                  "w_live", "decision", "missing_inputs", "model_sha8"};
+    for (int i = 0; i < kWitnessInputCount; ++i) c.push_back(ms3GateInputColumn(i));
+    // The send buffer selection: the survey kind fixed at planning, the surveys of the last 180 s at send, the MS1 counter.
+    for (const char* n : {"survey_tracking_id", "buffer_kind_from", "kind_scan_type", "kind_faims_cv", "kind_faims_enabled",
+                          "scan_range_lo", "scan_range_hi", "buffer_surveys", "buffer_first_resolve_ts", "buffer_last_resolve_ts",
+                          "buffer_last_survey_id", "buffer_centroids", "ms1_resolved_at_plan", "ms1_resolved_at_send",
+                          "last_ms1_tracking_id", "last_ms1_resolve_ts"})
+      c.push_back(n);
+    // The command cells the plan inputs read, as scan_commands.tsv prints them (LogFormat.h).
+    for (const char* n : {"mono_mass", "charge", "precursor_mz", "isolation_width", "qscore", "charge_cos", "charge_snr", "iso_cos",
+                          "snr", "charge_score", "activation", "collision_energy", "ppm_error", "precursor_intensity", "ion_type",
+                          "ion_index", "ms3_proteoform", "scan_description"})
+      c.push_back(n);
+    return c;
+  }
+
+  void IdaLogger::writeMs3GateRow(const Ms3GateRecord& r)
+  {
+    if (!ms3_gate_stream_.is_open()) return;
+    // Every cell through its own formatter, built before the lock: nothing sticks to the stream (LogFormat.h's rule).
+    const ScanCommandCells cells = scanCommandCells(r.cmd);
+    const std::pair<std::string, int> ion = ms3IonOf(r.cmd);
+    std::ostringstream row;
+    row << quoteLogCell(ScanCommandQueue::encode(r.cmd.scan_id)) << "\t" << quoteLogCell(r.plan.parent_id) << "\t"
+        << r.plan.precursor_id << "\t" << r.unit_kind << "\t" << r.unit << "\t" << r.plan.sweep_group_id << "\t" << r.plan.variant << "\t"
+        << r.plan.plan_ts << "\t" << r.eval.send_ts << "\t" << r.eval.eval_us << "\t" << r.sent_before << "\t"
+        << formatDigits(r.threshold, 6) << "\t" << r.list_length << "\t" << formatDigits(r.eval.w_static, 9) << "\t"
+        << formatDigits(r.eval.d, 17) << "\t" << formatDigits(r.eval.w_live, 17) << "\t" << r.decision << "\t" << r.eval.missing_inputs
+        << "\t" << r.model_sha8;
+    for (int i = 0; i < kWitnessInputCount; ++i) row << "\t" << formatF32(r.eval.x[static_cast<size_t>(i)]);
+    const Ms1Buffer::KindRef& k = r.plan.kind;
+    row << "\t" << quoteLogCell(r.plan.survey_id) << "\t" << k.kind_from << "\t" << k.kind.scan_type << "\t" << k.kind.faims_cv << "\t"
+        << k.kind.faims_enabled << "\t" << formatFixed4(k.lo) << "\t" << formatFixed4(k.hi) << "\t" << r.eval.buffer_surveys << "\t"
+        << r.eval.buffer_first_resolve_ts << "\t" << r.eval.buffer_last_resolve_ts << "\t" << quoteLogCell(r.eval.buffer_last_survey_id)
+        << "\t" << r.eval.buffer_centroids << "\t" << r.plan.ms1_resolved_at_plan << "\t" << r.eval.ms1_resolved_at_send << "\t"
+        << quoteLogCell(r.plan.last_ms1_id) << "\t" << r.plan.last_ms1_ts;
+    row << "\t" << cells.mono_mass << "\t" << cells.charge << "\t" << cells.precursor_mz << "\t" << cells.isolation_width << "\t"
+        << cells.qscore << "\t" << cells.charge_cos << "\t" << cells.charge_snr << "\t" << cells.iso_cos << "\t" << cells.snr << "\t"
+        << cells.charge_score << "\t" << cells.activation << "\t" << cells.collision_energy << "\t" << cells.ppm_error << "\t"
+        << cells.precursor_intensity << "\t" << ion.first << "\t" << ion.second << "\t" << r.plan.ms3_proteoform << "\t"
+        << quoteLogCell(std::string(r.cmd.scan_description)) << "\n";
+    std::lock_guard<std::mutex> lk(ms3_gate_mutex_);
+    ms3_gate_stream_ << row.str();
     ms3_gate_stream_.flush();
   }
 
@@ -1337,8 +1334,7 @@ namespace OpenMS
                         << (r.ms3_scan_id > 0 ? quoteLogCell(ScanCommandQueue::encode(r.ms3_scan_id)) : std::string()) << "\t"
                         << r.window << "\t" << r.ion_type << "\t" << r.ion_index << "\t" << r.charge << "\t"
                         << formatSig6(r.mz) << "\t" << formatSig6(r.width) << "\t" << formatSig6(r.ms2_intensity) << "\t"
-                        << formatSig6(r.window_snr) << "\t" << cys << "\t" << formatSig6(r.predicted_bond_yield) << "\t"
-                        << r.status << "\n";
+                        << formatSig6(r.window_snr) << "\t" << cys << "\t" << r.status << "\n";
     }
     quant_ms3_stream_.flush();
   }

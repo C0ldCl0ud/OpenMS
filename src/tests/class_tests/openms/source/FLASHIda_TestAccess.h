@@ -214,18 +214,56 @@ namespace OpenMS
     /// monitor_ms1, which is what makes the feature free when off.
     static bool hasMonitorDeconv(const FLASHIda& f) { return f.monitor_deconv_ != nullptr; }
 
-    /// ADR-0079: forget the last MS1 the W gate knows, so the next plan finds none (x_ms1_plan missing: failed).
-    static void forgetLastMs1(FLASHIda& f) { f.witness_last_ms1_ = WitnessLastMs1{}; }
+    // ---- The MS3 send gate (ADR-0082) -------------------------------------------------------------------------
+    /// The engine's send gate; null without a yield gate.
+    static Ms3SendGate* sendGate(FLASHIda& f) { return f.send_gate_.get(); }
 
-    /// ADR-0079: the tracking id of the last MS1 the W gate knows (x_ms1_plan's row).
-    static std::string lastMs1Id(const FLASHIda& f) { return f.witness_last_ms1_.tracking_id; }
-
-    /// ADR-0079: the scan_type of every survey the MS1 buffer holds, in resolve order.
-    static std::vector<std::string> ms1BufferKinds(const FLASHIda& f)
+    /// Replace the trees' W of every gated MS3 by @p fn(scan_id, w_static) (the gate's private test hook); an empty
+    /// function restores the trees. Set it before the first feed.
+    static void setGateW(Ms3SendGate& g, std::function<double(int, double)> fn)
     {
+      std::lock_guard<std::mutex> lock(g.mutex_);
+      g.w_for_test_ = std::move(fn);
+    }
+
+    /// The tracking id of the last MS1 the send gate knows (x_ms1_plan's row), and the MS1 it counted.
+    static std::string lastMs1Id(const Ms3SendGate& g)
+    {
+      std::lock_guard<std::mutex> lock(g.mutex_);
+      return g.last_ms1_.tracking_id;
+    }
+    static uint64_t ms1Count(const Ms3SendGate& g)
+    {
+      std::lock_guard<std::mutex> lock(g.mutex_);
+      return g.ms1_count_;
+    }
+
+    /// The scan_type of every survey the send gate's MS1 buffer holds, in resolve order.
+    static std::vector<std::string> ms1BufferKinds(const Ms3SendGate& g)
+    {
+      std::lock_guard<std::mutex> lock(g.mutex_);
       std::vector<std::string> out;
-      for (const BufferedSurvey& s : f.ms1_buffer_.surveys()) out.push_back(s.kind.scan_type);
+      for (const BufferedSurvey& s : g.buffer_.surveys()) out.push_back(s.kind.scan_type);
       return out;
+    }
+
+    /// The gate's leaf mutex, so a test can hold it and observe the drain wait on it (and on nothing else).
+    static std::mutex& gateMutex(Ms3SendGate& g) { return g.mutex_; }
+
+    /// The plan-time record the queue holds for the queued gated MS3 @p scan_id; nullopt if none.
+    static std::optional<Ms3GatePlan> gatePlan(const ScanCommandQueue& q, int scan_id)
+    {
+      std::lock_guard<std::mutex> lock(q.queue_mutex_);
+      const auto it = q.ms3_gate_plans_.find(scan_id);
+      if (it == q.ms3_gate_plans_.end()) return std::nullopt;
+      return it->second;
+    }
+
+    /// Gated MS3 records the queue still holds (queued, or planned and not yet pushed).
+    static size_t gatePlanCount(const ScanCommandQueue& q)
+    {
+      std::lock_guard<std::mutex> lock(q.queue_mutex_);
+      return q.ms3_gate_plans_.size();
     }
 
     // ---- One survey's selection on chosen PeakGroups (PrecursorSelection) -------------------------

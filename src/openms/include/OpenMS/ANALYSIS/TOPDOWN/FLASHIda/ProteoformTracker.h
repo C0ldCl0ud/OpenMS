@@ -40,7 +40,6 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/MS3FragmentMatcher.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms2Params.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3Registry.h>
-#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3WitnessGate.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/NotchSelection.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Refine.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanCommand.h>
@@ -101,9 +100,6 @@ namespace OpenMS
     /// == Multiplexed. Empty in every other mode. The tracker selects them because buildMS3 receives
     /// only scalars and has no access to the model's per-charge observations (ADR-0016).
     std::vector<NotchCandidate> notches;
-    /// ADR-0079: the target's W (its largest over its CE variants) when a `model: w` yield gate scored it; -1 otherwise.
-    /// Carried to the command (ScanCommand::witness_probability).
-    double witness_w = -1.0;
   };
 
   /// ADR-0080: one (fragment, charge) peak of the SPS pool -- a labelled fragment's single charge state, as
@@ -310,12 +306,6 @@ namespace OpenMS
   /// snr_min over the dispatching MS2 in the window buildMS3 commands (max(iso_width, 2.0) Th, so the planning number
   /// IS the later ScanCommand::window_snr), and ms3Admits -- and a fragment with no such charge never enters a pool.
   /// Null: no gate, today's plan exactly.
-  ///
-  /// ADR-0069 adds the yield gate: with `yield` set, a target walks its admitted charges strongest first and is admitted
-  /// on the first whose predicted bond yield (from `ms_ctx`, the charge's stage-1 scores and the ion index) reaches the
-  /// threshold -- after every test above, and before the target takes a budget place or a cleavage slot, so a refused
-  /// target hands its place on. An ungoverned plan with the yield gate on is handed a gate with no snapshot and no
-  /// spectrum: it gains the isolatable and charge-floor tests in the walk, and nothing else.
   struct Ms3PlanGate
   {
     const Ms3RegistrySnapshot* snapshot = nullptr;   ///< the proteoform's sent fragments (null: nothing sent)
@@ -323,11 +313,6 @@ namespace OpenMS
     int charge_floor = 0;                            ///< characterization.min_fragment_charge (0: none)
     double snr_min = 1.0;                            ///< a charge's window SNR must be strictly above this
     int max_targets = 0;                             ///< distinct cleavages per proteoform per run
-    const YieldGateConfig* yield = nullptr;          ///< ADR-0069 characterization.yield_gate (null: no yield test)
-    const ScanCommand* ms_ctx = nullptr;             ///< ADR-0069 the dispatching MS2 command: stage 0 of every MS3
-    /// ADR-0076: with `yield->model == W`, the plan's W gate. The walk scores each charge at the plan's running rank
-    /// (MS3 admitted so far + 1), records every verdict, and advances the rank only for a target that takes its place.
-    WitnessGate* witness = nullptr;
   };
 
   /**
@@ -446,7 +431,7 @@ namespace OpenMS
 
     /// ADR-0069: every isolatable charge of the mapped fragment (@p ion_type, @p ion_index) of @p precursor_id's model,
     /// strongest MS2 intensity first, each as a single-charge Ms3Target built as labelledFragments builds best_ms2's
-    /// (best_ms2 first on a tie). The quantification MS3's yield walk. Empty if the model or the fragment is unknown.
+    /// (best_ms2 first on a tie). The SPS pool's charges (labelledPeaks). Empty if the model or the fragment is unknown.
     std::vector<Ms3Target> labelledFragmentCharges(int precursor_id, const std::string& ion_type, int ion_index) const;
 
     /// ADR-0080: the SPS pool before its per-charge tests -- every isolatable charge of every labelled fragment
@@ -609,13 +594,9 @@ namespace OpenMS
     /// m.winner_params. Appends to @p out. @p mode_name only labels selectNotches' diagnostics.
     /// @p charges (a governed plan, ADR-0066): the mass's admitted charges, strongest first -- the first anchors and the
     /// notches come from these only. nullptr: the peak's representative charge and its whole envelope, as before.
-    /// @p acquire (ADR-0069, the yield gate on): the admitted charges the yield gate also admitted, strongest first --
-    /// the first anchors and separate acquires only these, while multiplexed notches still come from @p charges.
-    /// nullptr: @p charges anchors and separate acquires from it, as before.
     void emitRawMassTarget_(const ProteoformModel& m, const PeakRecord& pr, const std::string& ion_type, int ion_index,
                             const char* mode_name, std::vector<Ms3Target>& out,
-                            const std::vector<ChargeRecord>* charges = nullptr,
-                            const std::vector<ChargeRecord>* acquire = nullptr) const;
+                            const std::vector<ChargeRecord>* charges = nullptr) const;
 
     const Config& config_;
     IdaLogger& logger_;

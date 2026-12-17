@@ -32,9 +32,9 @@ set(sources_list_h
         FLASHIda/MassOffset.h
         FLASHIda/MS3FragmentMatcher.h
         FLASHIda/Ms1Buffer.h
+        FLASHIda/Ms3SendGate.h
         FLASHIda/Ms3WitnessGate.h
         FLASHIda/Ms3WitnessModel.h
-        FLASHIda/Ms3YieldModel.h
         FLASHIda/PrecursorBoard.h
         FLASHIda/PrecursorSelection.h
         FLASHIda/ProteomeSearch.h

@@ -24,21 +24,17 @@ namespace OpenMS
 {
   namespace
   {
-    const double kNaN = std::numeric_limits<double>::quiet_NaN();
-
-    /// log10(max(value, 1)) of the value rounded to 32 bits, rounded to 32 bits (w_gate.py log10_floor1).
+    /// log10(max(v, 1)) of the logged 64-bit value, rounded to 32 bits (db27's log inputs); NaN stays NaN.
     float log10Floor1(double v)
     {
-      const float f = toFloat32(v);
-      if (std::isnan(f)) return std::numeric_limits<float>::quiet_NaN();
-      return toFloat32(std::log10(std::max(static_cast<double>(f), 1.0)));
+      if (std::isnan(v)) return std::numeric_limits<float>::quiet_NaN();
+      return toFloat32(std::log10(std::max(v, 1.0)));
     }
 
     [[noreturn]] void refuse(const std::string& origin, const std::string& what)
     {
       throw std::invalid_argument("FLASHIda: the W model " + origin + " is not usable: " + what
-                                  + " (ADR-0079; share/OpenMS/FLASHIDA/ms3_w_gate.json is a byte copy of the ms3_esm "
-                                    "package 17's w_v13.json).");
+                                  + " (ADR-0082; share/OpenMS/FLASHIDA/ms3_w_gate.json is a byte copy of W8, k160_W8.json).");
     }
 
     /// The member @p key of the object @p j; refuses when @p j is not an object or has no such member.
@@ -87,44 +83,49 @@ namespace OpenMS
 
   namespace
   {
-    const char* const kW17InputNames[kW17InputCount] = {
+    // k160_W8_spec.json "inputs", in model order.
+    const char* const kW8InputNames[kWitnessInputCount] = {
         "frag_N", "z_ms2", "z_ms3", "z_ms3_per_res", "ce1", "cid3", "log10_intensity", "L", "id_score", "iso_cos", "qscore", "snr",
         "has_shift", "mass_ms2", "mass_ms3", "x_prec_intensity", "x_prec_qscore", "x_prec_iso_cos", "x_prec_snr", "x_ms1_plan",
         "x_charge_snr", "x_charge_cos", "x_charge_score", "x_ppm_error", "x_ms2_mass_count", "x_ms2_tic_coverage",
-        "x_ms2_precursor_share", "x_ms2_fragment_count", "x_ms2_tag_count", "x_ms2_ions", "pk3_since_start", "pk3_since_apex",
-        "pk3_since_last", "pk3_missed", "pk3_rel_max", "pk3_log_max", "pk3_trend", "pk3_n_seen"};
-    const char* const kW17RawNames[kW17RawCount] = {
+        "x_ms2_precursor_share", "x_ms2_fragment_count", "x_ms2_tag_count", "x_ms2_ions", "pk3_since_start@send",
+        "pk3_since_apex@send", "pk3_since_last@send", "pk3_missed@send", "pk3_rel_max@send", "pk3_log_max@send",
+        "pk3_trend@send", "pk3_n_seen@send", "wait_s", "plan_pos", "surveys_since_plan", "since_last_survey_s"};
+    const char* const kW8RawNames[kW8RawCount] = {
         "frag_N", "z_ms2", "z_ms3", "ce1", "cid3", "intensity", "L", "id_score", "iso_cos", "qscore", "snr", "has_shift", "mass_ms2",
         "mass_ms3", "x_prec_intensity", "x_prec_qscore", "x_prec_iso_cos", "x_prec_snr", "x_ms1_plan", "x_charge_snr", "x_charge_cos",
         "x_charge_score", "x_ppm_error", "x_ms2_mass_count", "x_ms2_tic_coverage", "x_ms2_precursor_share", "x_ms2_fragment_count",
         "x_ms2_tag_count", "x_ms2_ions"};
   } // namespace
 
-  const char* w17InputName(int index) { return (index >= 0 && index < kW17InputCount) ? kW17InputNames[index] : "?"; }
-  const char* w17RawName(int index) { return (index >= 0 && index < kW17RawCount) ? kW17RawNames[index] : "?"; }
+  const char* w8InputName(int index) { return (index >= 0 && index < kWitnessInputCount) ? kW8InputNames[index] : "?"; }
+  const char* w8RawName(int index) { return (index >= 0 && index < kW8RawCount) ? kW8RawNames[index] : "?"; }
 
-  std::array<float, kW17InputCount> w17ModelInputs(const std::array<double, kW17RawCount>& raw, const std::array<double, 8>& pk3)
+  std::array<float, kWitnessInputCount> w8ModelInputs(const std::array<double, kW8RawCount>& raw,
+                                                      const std::array<double, kW8PeakInputCount>& pk3,
+                                                      const std::array<double, kW8QueueInputCount>& queue)
   {
-    std::array<float, kW17InputCount> x{};
-    const double z3 = raw[kW17ZMs3];
-    const double L = raw[kW17L];
-    const double inten = raw[kW17Intensity];
-    x[0] = toFloat32(raw[kW17FragN]);
-    x[1] = toFloat32(raw[kW17ZMs2]);
+    std::array<float, kWitnessInputCount> x{};
+    const double z3 = raw[kW8ZMs3];
+    const double L = raw[kW8L];
+    x[0] = toFloat32(raw[kW8FragN]);
+    x[1] = toFloat32(raw[kW8ZMs2]);
     x[2] = toFloat32(z3);
-    x[3] = (!std::isnan(L) && L != 0.0) ? toFloat32(z3 / L) : std::numeric_limits<float>::quiet_NaN();
-    x[4] = toFloat32(raw[kW17Ce1]);
-    x[5] = toFloat32(raw[kW17Cid3]);
-    // log10_intensity: of the raw value as given, not rounded to 32 bits first (w_gate_v17.model_inputs).
-    x[6] = std::isnan(inten) ? std::numeric_limits<float>::quiet_NaN() : toFloat32(std::log10(std::max(inten, 1.0)));
+    x[3] = (!std::isnan(L) && L != 0.0) ? toFloat32(z3 / L) : std::numeric_limits<float>::quiet_NaN();   // 64 bits, then 32
+    x[4] = toFloat32(raw[kW8Ce1]);
+    x[5] = toFloat32(raw[kW8Cid3]);
+    x[6] = log10Floor1(raw[kW8Intensity]);
     x[7] = toFloat32(L);
-    // Raw slots kW17IdScore .. kW17Ms2Ions are model columns 8 .. 29, in the same order.
-    for (int r = kW17IdScore; r < kW17RawCount; ++r)
+    // Raw slots kW8IdScore .. kW8Ms2Ions are model columns 8 .. 29, in the same order. db27: the log10 of the logged
+    // 64-bit value, then float32 (package 17 rounded to 32 bits first; W8 was fitted on db27).
+    for (int r = kW8IdScore; r < kW8RawCount; ++r)
     {
-      const bool log10_input = (r == kW17IdScore || r == kW17PrecIntensity || r == kW17Ms1Plan || r == kW17Ms2MassCount);
+      const bool log10_input = (r == kW8IdScore || r == kW8PrecIntensity || r == kW8Ms1Plan || r == kW8Ms2MassCount);
       x[static_cast<size_t>(r + 1)] = log10_input ? log10Floor1(raw[static_cast<size_t>(r)]) : toFloat32(raw[static_cast<size_t>(r)]);
     }
-    for (size_t k = 0; k < 8; ++k) x[30 + k] = toFloat32(pk3[k]);
+    for (size_t k = 0; k < static_cast<size_t>(kW8PeakInputCount); ++k) x[kW8PlanInputCount + k] = toFloat32(pk3[k]);
+    for (size_t k = 0; k < static_cast<size_t>(kW8QueueInputCount); ++k)
+      x[kW8PlanInputCount + kW8PeakInputCount + k] = toFloat32(queue[k]);
     return x;
   }
 
@@ -151,7 +152,7 @@ namespace OpenMS
     WitnessModel m = parse(bytes, origin, kWitnessInputCount);
     if (m.sha256() != kWitnessModelSha256)
       refuse(origin, "its SHA-256 is " + m.sha256() + ", not " + std::string(kWitnessModelSha256)
-                         + " (package 17's w_v13.json)");
+                         + " (W8, k160_W8.json)");
     return m;
   }
 
@@ -179,7 +180,7 @@ namespace OpenMS
     }
     const nlohmann::json& learner = child(j, "learner", origin);
 
-    // The structure checks; the shipped loader also checks the file's SHA-256 (ADR-0079).
+    // The structure checks; the shipped loader also checks the file's SHA-256 (ADR-0082).
     const nlohmann::json& objective_name = child(child(learner, "objective", origin), "name", origin);
     if (!objective_name.is_string() || objective_name.get<std::string>() != "binary:logistic")
       refuse(origin, "the objective is not binary:logistic");
@@ -201,6 +202,16 @@ namespace OpenMS
       refuse(origin, "base_score is not a number: " + base_text);
     }
     if (!(base > 0.0 && base < 1.0)) refuse(origin, "base_score is not in (0, 1)");
+    // Feature names, when the file carries them, must be W8's inputs in model order (k160_W8.json carries none).
+    if (learner.contains("feature_names") && learner.at("feature_names").is_array() && !learner.at("feature_names").empty())
+    {
+      const nlohmann::json& names = learner.at("feature_names");
+      if (static_cast<int>(names.size()) != num_features) refuse(origin, "feature_names does not hold " + std::to_string(num_features) + " names");
+      if (num_features == kWitnessInputCount)
+        for (int i = 0; i < num_features; ++i)
+          if (!names[static_cast<size_t>(i)].is_string() || names[static_cast<size_t>(i)].get<std::string>() != w8InputName(i))
+            refuse(origin, "feature name " + std::to_string(i) + " is not " + w8InputName(i));
+    }
 
     const nlohmann::json& booster = child(learner, "gradient_booster", origin);
     const nlohmann::json& booster_name = child(booster, "name", origin);
@@ -216,7 +227,11 @@ namespace OpenMS
     WitnessModel m;
     m.origin_ = origin;
     m.num_features_ = num_features;
-    m.intercept_ = std::log(base / (1.0 - base));
+    // XGBoost's base margin in float32: -log(1 / b - 1), b the base score rounded to 32 bits.
+    {
+      const float b = toFloat32(base);
+      m.base_margin_ = toFloat32(-std::log(static_cast<double>(toFloat32(static_cast<double>(toFloat32(1.0 / static_cast<double>(b))) - 1.0))));
+    }
     m.trees_.reserve(trees.size());
     for (size_t t = 0; t < trees.size(); ++t)
     {
@@ -263,9 +278,11 @@ namespace OpenMS
     return m;
   }
 
-  double WitnessModel::wOf(const float* x) const
+  float WitnessModel::marginOf(const float* x) const
   {
-    double sum = intercept_;
+    // XGBoost's CPU predictor: the base margin, then each tree's leaf in tree order, every sum rounded to float32. A sum
+    // of two floats is exact in 64 bits up to one rounding, so rounding the 64-bit sum is the float addition.
+    float sum = base_margin_;
     for (const Tree& t : trees_)
     {
       size_t i = 0;
@@ -277,8 +294,16 @@ namespace OpenMS
         else
           i = static_cast<size_t>(v < t.value[i] ? t.left[i] : t.right[i]);
       }
-      sum += static_cast<double>(t.value[i]);
+      sum = toFloat32(static_cast<double>(sum) + static_cast<double>(t.value[i]));
     }
-    return 1.0 / (1.0 + std::exp(-sum));
+    return sum;
+  }
+
+  double WitnessModel::wOf(const float* x) const
+  {
+    const float z = marginOf(x);
+    const float e = toFloat32(std::exp(-static_cast<double>(z)));
+    const float den = toFloat32(static_cast<double>(e) + 1.0);
+    return static_cast<double>(toFloat32(1.0 / static_cast<double>(den)));
   }
 } // namespace OpenMS

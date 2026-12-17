@@ -67,7 +67,7 @@ START_SECTION(schema_column_counts)
   auto r = TSVFile::parse(dir + "/scan_results.tsv");
   auto i = TSVFile::parse(dir + "/identification.tsv");
 
-  TEST_EQUAL(c.headers.size(), 47)   // E6: + scan_description; P5: + precursor_id; + ms3_proteoform (wide MS3 fragment); ADR-0012: + faims_enabled;
+  TEST_EQUAL(c.headers.size(), 46)   // E6: + scan_description; P5: + precursor_id; + ms3_proteoform (wide MS3 fragment); ADR-0012: + faims_enabled;
                                      // ADR-0026 d6: + first_mass/last_mass (32 -> 34). Inserted between faims_enabled and
                                      // enqueue_ts, so every c.colIndex pinned below and c.headers.back() are unchanged --
                                      // that they still pass IS the proof the insertion point was the only admissible one.
@@ -77,6 +77,8 @@ START_SECTION(schema_column_counts)
                                      // ADR-0072: + max_it (37 -> 38), in the same gap, for the same reason.
                                      // ADR-0076: + witness_probability (38 -> 39), after predicted_bond_yield, same reason.
                                      // ADR-0078: + the 7 charge_check columns (39 -> 46), after max_it, same reason.
+                                     // ADR-0082: - predicted_bond_yield (47 -> 46); witness_probability and max_it move
+                                     // up one, enqueue_ts stays last.
   // E5: + ms_level; F5: + winner_tracking_id; slim-down: -5 id-payload cols (34->29); per-charge
   // deconv output replaced 4 columns (masses/intensities/min_charge/max_charge) with 3
   // (masses/charges/intensities), min and max being derivable from the charge list (29->28); then
@@ -139,9 +141,9 @@ START_SECTION(schema_column_counts)
   TEST_EQUAL(c.colIndex("faims_enabled"), 30)
   TEST_EQUAL(c.colIndex("decision_survey_id"), 33)
   TEST_EQUAL(c.colIndex("isolation_purity"), 34)
-  TEST_EQUAL(c.colIndex("predicted_bond_yield"), 35)          // ADR-0069: -1 on every row until a yield gate tests it
-  TEST_EQUAL(c.colIndex("witness_probability"), 36)           // ADR-0076: -1 on every row until a W gate scores it
-  TEST_EQUAL(c.colIndex("max_it"), 37)                        // ADR-0072: the max_it sent; enqueue_ts stays last
+  TEST_EQUAL(c.colIndex("predicted_bond_yield"), -1)          // ADR-0082: removed with the bond-yield model
+  TEST_EQUAL(c.colIndex("witness_probability"), 35)           // ADR-0076: -1 on every row until a W gate scores it
+  TEST_EQUAL(c.colIndex("max_it"), 36)                        // ADR-0072: the max_it sent; enqueue_ts stays last
   TEST_EQUAL(r.headers.front(), std::string("tracking_id"))
   TEST_EQUAL(r.colIndex("ms_level"), 1)
   TEST_EQUAL(r.headers.back(), std::string("search_ms"))      // ADR-0061 push 4b: the search block follows the kinetic one
@@ -202,8 +204,8 @@ START_SECTION(schema_column_counts)
 END_SECTION
 
 /////////////////////////////////////////////////////////////
-// ADR-0079 -- ms3_gate.tsv: opened in every run (a method without a W gate writes its header only), one row per MS3
-// candidate a W-gated plan considered; the header is the order the C++ writer emits.
+// ADR-0082 d.10 -- ms3_gate.tsv: opened in every run (a method without a yield gate writes its header only), one row per
+// send-gate decision at an MS3's dequeue; the header is the order the C++ writer emits (IdaLogger::ms3GateColumns).
 /////////////////////////////////////////////////////////////
 START_SECTION(ms3_gate_columns)
 {
@@ -211,17 +213,33 @@ START_SECTION(ms3_gate_columns)
   std::string json = buildJsonWithLogDir(dir, true);
   FLASHIda ida(const_cast<char*>(json.c_str()));
   auto g = TSVFile::parse(dir + "/ms3_gate.tsv");
-  TEST_EQUAL(g.headers.size(), 103)   // 44 identity, plan, decision and command cells + 38 inputs + 8 peak features + 13
-  TEST_EQUAL(g.rows.size(), 0)        // no W gate: the header only
-  TEST_EQUAL(g.headers.front(), std::string("parent_tracking_id"))
-  TEST_EQUAL(g.colIndex("tracking_id"), 3)
-  TEST_EQUAL(g.colIndex("reason"), 19)
-  TEST_EQUAL(g.colIndex("mono_mass"), 23)
-  TEST_EQUAL(g.colIndex("in_frag_N"), 44)
-  TEST_EQUAL(g.colIndex("in_pk3_n_seen"), 81)
-  TEST_EQUAL(g.colIndex("pk3_since_start"), 82)
-  TEST_EQUAL(g.colIndex("buffer_kind_from"), 90)
-  TEST_EQUAL(g.headers.back(), std::string("covered_bonds"))
+  TEST_EQUAL(g.headers.size(), 95)    // 19 identity and decision cells + 42 inputs + 16 buffer cells + 18 command cells
+  TEST_EQUAL(g.rows.size(), 0)        // no yield gate: the header only
+  TEST_EQUAL(g.headers == IdaLogger::ms3GateColumns(), true)
+  TEST_EQUAL(g.headers.front(), std::string("tracking_id"))
+  TEST_EQUAL(g.colIndex("parent_tracking_id"), 1)
+  TEST_EQUAL(g.colIndex("unit"), 4)
+  TEST_EQUAL(g.colIndex("send_ts"), 8)
+  TEST_EQUAL(g.colIndex("threshold"), 11)
+  TEST_EQUAL(g.colIndex("w_static"), 13)
+  TEST_EQUAL(g.colIndex("d"), 14)
+  TEST_EQUAL(g.colIndex("w_live"), 15)
+  TEST_EQUAL(g.colIndex("decision"), 16)
+  TEST_EQUAL(g.colIndex("missing_inputs"), 17)
+  TEST_EQUAL(g.colIndex("in_frag_N"), 19)
+  TEST_EQUAL(g.colIndex("in_x_ms2_ions"), 48)
+  TEST_EQUAL(g.colIndex("in_pk3_since_start"), 49)   // W8's "pk3_since_start@send", without the "@send"
+  TEST_EQUAL(g.colIndex("in_pk3_n_seen"), 56)
+  TEST_EQUAL(g.colIndex("in_wait_s"), 57)
+  TEST_EQUAL(g.colIndex("in_since_last_survey_s"), 60)
+  TEST_EQUAL(g.colIndex("survey_tracking_id"), 61)
+  TEST_EQUAL(g.colIndex("buffer_kind_from"), 62)
+  TEST_EQUAL(g.colIndex("last_ms1_resolve_ts"), 76)
+  TEST_EQUAL(g.colIndex("mono_mass"), 77)
+  TEST_EQUAL(g.headers.back(), std::string("scan_description"))
+  // ADR-0079's planning-time columns are gone.
+  TEST_EQUAL(g.colIndex("planner_rank"), -1)
+  TEST_EQUAL(g.colIndex("covered_bonds"), -1)
 }
 END_SECTION
 
@@ -235,7 +253,7 @@ START_SECTION(quant_ms3_columns)
   std::string json = buildJsonWithLogDir(dir, true);
   FLASHIda ida(const_cast<char*>(json.c_str()));
   auto q = TSVFile::parse(dir + "/quant_ms3.tsv");
-  TEST_EQUAL(q.headers.size(), 14)
+  TEST_EQUAL(q.headers.size(), 13)   // ADR-0082: - predicted_bond_yield
   TEST_EQUAL(q.rows.size(), 0)        // no quantification MS3: the header only
   TEST_EQUAL(q.headers.front(), std::string("parent_tracking_id"))
   TEST_EQUAL(q.colIndex("tracking_id"), 2)
@@ -283,7 +301,6 @@ START_SECTION(commands_ms2_columns)
     pint_ok   = pint_ok   && posFinite(toD(cell(t, row, "precursor_intensity")));
     parent_ok = parent_ok && isTrackingId(cell(t, row, "parent_tracking_id"));  // == its MS1
     ion_ok    = ion_ok    && cell(t, row, "ion_type").empty() && (cell(t, row, "ion_index") == "0");
-    pby_ok    = pby_ok    && (cell(t, row, "predicted_bond_yield") == "-1");  // ADR-0069: no yield gate tests an MS2
     pby_ok    = pby_ok    && (cell(t, row, "witness_probability") == "-1");   // ADR-0076: no W gate scores an MS2
     maxit_ok  = maxit_ok  && (cell(t, row, "max_it") == "0.0000");            // ADR-0072: this config's ms2 sets none
     nosemi    = nosemi    && (cell(t, row, "charge").find(';') == std::string::npos)
@@ -352,7 +369,6 @@ START_SECTION(commands_ms3_two_stage)
     hcd_stage1_ok = hcd_stage1_ok && hcd.size() == 2 && std::abs(toD(hcd[1]) - 35.0) < 1.0;
 
     ion_ok = ion_ok && ionTypeOk(cell(t, row, "ion_type")) && (std::atoi(cell(t, row, "ion_index").c_str()) >= 1);
-    pby_ok = pby_ok && (cell(t, row, "predicted_bond_yield") == "-1");  // ADR-0069: no yield_gate in this config
     pby_ok = pby_ok && (cell(t, row, "witness_probability") == "-1");   // ADR-0076: no W gate in this config
     std::string parent = cell(t, row, "parent_tracking_id");
     parent_ok = parent_ok && isTrackingId(parent);  // == its MS2

@@ -572,9 +572,9 @@ set(analysis_executables_list
   FLASHIda_LoggingFields2_test
   FLASHIda_LogFormat_test
   FLASHIda_ConsoleView_test
-  FLASHIda_Ms3YieldModel_test
   FLASHIda_Ms3WitnessModel_test
-  FLASHIda_Ms3WGateV17_test
+  # ADR-0082: the MS3 send gate against the W8 contract package (test-data-private/ms3_w_gate_w8, PRIVATE).
+  FLASHIda_Ms3SendGate_test
   FLASHIda_AnnotatorMetrics_test
   FLASHIda_ChanceMatch_test
   FLASHIda_ChargeCheck_test

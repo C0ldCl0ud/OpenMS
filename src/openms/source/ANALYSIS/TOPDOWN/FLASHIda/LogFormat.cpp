@@ -9,6 +9,9 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/LogFormat.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/ScanCommand.h>
 
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -102,6 +105,35 @@ namespace OpenMS
     c.last_mass = formatFixed4(cmd.last_mass);
     c.max_it = formatFixed4(cmd.max_it);
     return c;
+  }
+
+  std::pair<std::string, int> ms3IonOf(const ScanCommand& cmd)
+  {
+    std::string ion_type;
+    int ion_index = 0;
+    if (cmd.msn_level == 3 && std::strlen(cmd.scan_description) > 4)
+    {
+      std::string desc(cmd.scan_description);
+      // rfind: the charge delimiter is the LAST '@'. The 3-char base-94 tracking id can itself contain '@'
+      // (0x40, e.g. id "!#@"); find() would lock onto the id's '@' and mis-parse the ion (logging the marker
+      // 'R' as ion_type + a mass digit as ion_index). The mass token has no '@', so rfind('@') is exactly the
+      // charge delimiter. (Matches the test-side decodeTrailingIon, which also uses rfind.)
+      auto at_pos = desc.rfind('@');
+      if (at_pos != std::string::npos)
+      {
+        size_t pos = at_pos + 1;
+        while (pos < desc.size() && (std::isdigit(static_cast<unsigned char>(desc[pos])) || desc[pos] == '-'))
+          pos++;
+        if (pos < desc.size() && std::isalpha(static_cast<unsigned char>(desc[pos])))
+        {
+          ion_type = std::string(1, desc[pos]);
+          pos++;
+          if (pos < desc.size())
+            ion_index = std::atoi(desc.c_str() + pos);
+        }
+      }
+    }
+    return {ion_type, ion_index};
   }
 
 } // namespace OpenMS

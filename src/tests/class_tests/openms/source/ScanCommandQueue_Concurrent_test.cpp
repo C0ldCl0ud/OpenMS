@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
@@ -1649,6 +1650,97 @@ START_SECTION(ms3_plan_conservation_under_a_racing_drain)
   }
   TEST_EQUAL(missing, 0)
   TEST_EQUAL(twice, 0)
+}
+END_SECTION
+
+// ADR-0082: conservation with the send gate deciding in the racing drain. Governed plans (replaceMs3Plan) and ungoverned
+// ones (pushAll) of registered MS3; the gate refuses every third id. Every MS3 id ends exactly once as dequeued, withdrawn,
+// reconciled, refused (a governed one through the expiry inbox, an ungoverned one through the refusal inbox) or still
+// queued; every decision has its record, and no gate record outlives its command.
+START_SECTION(ms3_plan_conservation_with_a_refused_bucket)
+{
+  Config cfg{std::string(minimal_config)};
+  ScanCommandQueue q(cfg);
+  YieldGateConfig gc;
+  gc.thresholds.assign(1000, 0.5);   // never exhausted here: every refusal is the W's
+  Ms3SendGate gate(nullptr, gc);
+  FLASHIdaTestAccess::setGateW(gate, [](int id, double) { return id % 3 == 0 ? 0.1 : 0.9; });
+  q.setSendGate(&gate);
+  auto planOf = [](int precursor_id) {
+    Ms3GatePlan p;
+    p.raw.fill(std::numeric_limits<double>::quiet_NaN());
+    p.parent_id = "!!#";
+    p.precursor_id = precursor_id;
+    return p;
+  };
+
+  std::atomic<bool> stop{false};
+  std::vector<int> dequeued;
+  std::thread drain([&] {
+    while (!stop.load())
+    {
+      if (auto c = q.dequeue()) dequeued.push_back(c->scan_id);
+      else std::this_thread::yield();
+    }
+  });
+  std::vector<int> built, withdrawn, reconciled;
+  int id = 5000;
+  for (int round = 0; round < 200; ++round)
+  {
+    // A governed plan of one proteoform.
+    const Ms3RegistrySnapshot snap = q.ms3Snapshot(pkey(12351.39));
+    std::vector<Ms3PlanItem> items;
+    for (int k = 0; k < 3; ++k)
+    {
+      items.push_back(ms3Item(++id, "b", 10 + (round + k) % 6, 4 + k, 100.0 * (1 + round % 7)));
+      q.registerMs3Gate(id, planOf(1));
+      built.push_back(id);
+    }
+    const Ms3ReplanResult r = q.replaceMs3Plan(pkey(12351.39), std::move(items), snap.generation, 3);
+    withdrawn.insert(withdrawn.end(), r.withdrawn_scan_ids.begin(), r.withdrawn_scan_ids.end());
+    reconciled.insert(reconciled.end(), r.reconciled_scan_ids.begin(), r.reconciled_scan_ids.end());
+    // An ungoverned plan of another precursor, pushed in one hold.
+    std::vector<ScanCommand> loose;
+    for (int k = 0; k < 2; ++k)
+    {
+      ScanCommand c = ms2(++id, 4 + k, 800.0 + k, 1);
+      c.msn_level = 3;
+      q.registerMs3Gate(id, planOf(2 + round));
+      loose.push_back(c);
+      built.push_back(id);
+    }
+    q.pushAll(loose);
+  }
+  stop = true;
+  drain.join();
+  const std::vector<int> queued = drainIds(q);
+  std::vector<int> refused;
+  for (const Ms3PlanItem& it : q.takeMs3Expired().items)
+    for (const ScanCommand& c : it.commands) refused.push_back(c.scan_id);
+  for (const Ms3Refused& r : q.takeMs3Refused()) refused.insert(refused.end(), r.scan_ids.begin(), r.scan_ids.end());
+  std::map<int, int> seen;
+  for (const auto& v : {dequeued, withdrawn, reconciled, refused, queued})
+    for (int x : v) ++seen[x];
+  int missing = 0, twice = 0;
+  for (int x : built)
+  {
+    if (seen[x] == 0) ++missing;
+    if (seen[x] > 1) ++twice;
+  }
+  const std::vector<Ms3GateRecord> recs = q.takeMs3GateRecords();
+  int refused_records = 0, sent_records = 0, wrong = 0;
+  for (const Ms3GateRecord& r : recs)
+  {
+    (r.sent ? sent_records : refused_records) += 1;
+    if (r.sent == (r.cmd.scan_id % 3 == 0)) ++wrong;   // the W decides: every third id refused, the rest sent
+  }
+  TEST_EQUAL(missing, 0)
+  TEST_EQUAL(twice, 0)
+  TEST_EQUAL(refused.empty(), false)                                  // non-vacuity: the gate refused
+  TEST_EQUAL(sent_records, static_cast<int>(dequeued.size() + queued.size()))
+  TEST_EQUAL(refused_records, static_cast<int>(refused.size()))       // one record per refused id (no sweeps here)
+  TEST_EQUAL(wrong, 0)
+  TEST_EQUAL(FLASHIdaTestAccess::gatePlanCount(q), 0)                  // no record outlives its command
 }
 END_SECTION
 

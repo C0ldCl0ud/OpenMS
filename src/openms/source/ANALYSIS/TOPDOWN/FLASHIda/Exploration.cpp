@@ -36,7 +36,6 @@
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/AnnotatorMetrics.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/EventLog.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/MS3FragmentMatcher.h>
-#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3YieldModel.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/NotchSelection.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/SpectralDeconvolution.h>
 
@@ -1026,14 +1025,13 @@ namespace OpenMS
         // The winner's own search (ADR-0061 push 4c): the next level is planned from the PrSM its worker found, so
         // no proteome search runs here, under the analysis lock. No search ran (the inline path): the inline matcher.
         const ExplorationVariant& winner = group.variants[best_idx];
-        // ADR-0079: the MS3 of a sweep winner are W-gated like a regular MS2's, the parent inputs from the winner's own
-        // logged rows (the provider).
+        // The plan-level send-gate context of the winner's MS3, the parent inputs from the winner's own logged rows (the
+        // provider; null without a send gate).
         std::unique_ptr<WitnessPlanContext> wctx = witness_ctx_provider_ ? witness_ctx_provider_(winner.cmd) : nullptr;
         auto next_nlr = initiateNextLevel(group.msn_level,
             winner.result, group.faims_cv, queue,
             &winner.cmd, tracker, precursor_id,  // P5: same precursor_id model key
             winner.prsm ? &*winner.prsm : nullptr, wctx.get());
-        info.witness = next_nlr.witness;
         info.commands.insert(info.commands.end(), next_nlr.commands.begin(), next_nlr.commands.end());
         // Carry the per-command MS2 contexts out ALONGSIDE the commands. Without this the MS3s this
         // branch dispatches are acquired but never identified: a fixed-CE MS3 returns on the REGULAR
@@ -1272,7 +1270,7 @@ namespace OpenMS
   {
     NextLevelResult nlr;
     if (!search.ran) return nlr;
-    if (witness_ctx != nullptr) completeWitnessContext(*witness_ctx, search);   // ADR-0079
+    if (witness_ctx != nullptr) completeWitnessContext(*witness_ctx, search);   // ADR-0082: the parent's plan inputs
 
     const int next_level = msn_level + 1;
     const auto& this_cfg = config_.level(msn_level);
@@ -1336,7 +1334,6 @@ namespace OpenMS
     nlr.commands = std::move(dispatched.commands);
     nlr.ms3_contexts = std::move(dispatched.ms3_contexts);
     nlr.governed = std::move(dispatched.governed);   // ADR-0066: engaged only when per_proteoform governs the dispatch
-    nlr.witness = std::move(dispatched.witness);      // ADR-0079
     return nlr;
   }
 
@@ -1385,14 +1382,12 @@ namespace OpenMS
       return FragmentAnalysis::windowSnr(source, t.frag_mz - width / 2.0, t.frag_mz + width / 2.0,
                                          t.stage1_scores.precursor_intensity);
     };
-    const std::optional<YieldGateConfig>& yield_gate = config_.quantification().ms3_yield_gate;
-    bool yield_refused = false;   // ADR-0069: a fragment had an SNR-positive charge and the yield gate refused every one
 
-    // ADR-0080: the SPS pool. Every labelled (fragment, charge) peak is tested once, with the anchor's own tests (window
-    // SNR > 1, then the yield gate when set), and writes no event line, so events.log is ADR-0064's at sps_windows 1.
+    // ADR-0080: the SPS pool. Every labelled (fragment, charge) peak is tested once, with the anchor's own test (window
+    // SNR > 1; ADR-0082: no yield test), and writes no event line, so events.log is ADR-0064's at sps_windows 1.
     // A peak is keyed by (ion type, ion index, |charge|); `used` holds every peak an MS3 of this dispatch isolates, and
     // the anchor walk below skips a used peak as if it had failed. At sps_windows 1 only anchors are used, and an anchor
-    // is never another fragment's charge, so the walk is ADR-0064/0069's exactly.
+    // is never another fragment's charge, so the walk is ADR-0064's exactly.
     using PeakKey = std::tuple<std::string, int, int>;
     auto keyOf = [](const Ms3Target& t) { return PeakKey{t.ion_type, t.ion_index, std::abs(t.frag_charge)}; };
     auto windowOf = [](const Ms3Target& t) {
@@ -1414,42 +1409,11 @@ namespace OpenMS
       r.ms2_intensity = p.intensity;
       r.window_snr = windowSnrOf(p.target);
       r.cys_positions = p.cys_positions;
-      if (!(r.window_snr > 1.0)) r.status = "snr";
-      else if (yield_gate)
-      {
-        const YieldPrediction pred = predictBondYield(yield_gate->coefficients,
-                                                      yieldInputsOf(ms_ctx, p.target.stage1_scores, p.target.ion_index));
-        r.predicted_bond_yield = pred.e;
-        r.status = yieldAdmits(*yield_gate, pred) ? "candidate" : "yield";
-      }
-      else r.status = "candidate";
+      r.status = (r.window_snr > 1.0) ? "candidate" : "snr";
       row_of.emplace(keyOf(p.target), out.pool_rows.size());
       out.pool_rows.push_back(std::move(r));
     }
 
-    // ADR-0069: the fragment's charges strongest first, each through the SNR test and then the yield test; the first to
-    // pass both buys the MS3. None: the fragment is refused. @p any_snr: it had an SNR-positive charge.
-    auto walkCharges = [&](const Ms3Target& candidate, Ms3Target& t, double& snr, double& e, bool& any_snr) {
-      for (const Ms3Target& c : tracker.labelledFragmentCharges(precursor_id, candidate.ion_type, candidate.ion_index))
-      {
-        if (used.count(keyOf(c)) != 0) continue;   // ADR-0080: a window of an earlier MS3 of this dispatch
-        const double s = windowSnrOf(c);
-        if (!(s > 1.0)) continue;
-        any_snr = true;
-        const YieldInputs in = yieldInputsOf(ms_ctx, c.stage1_scores, c.ion_index);
-        const YieldPrediction pred = predictBondYield(yield_gate->coefficients, in);
-        if (yieldAdmits(*yield_gate, pred))
-        {
-          t = c;
-          snr = s;
-          e = pred.e;
-          return true;
-        }
-        logYieldVerdict("quantification", precursor_id, c.ion_type, c.ion_index, std::abs(c.frag_charge), "refused",
-                        *yield_gate, in, pred);
-      }
-      return false;
-    };
     int windows_total = 0;   // ADR-0080: stage-1 windows over every MS3 bought, for the [QUANT-MS3] line
     auto buy = [&](const Ms3Target& t, double snr) {
       const char ion_type = t.ion_type.empty() ? '\0' : t.ion_type[0];
@@ -1511,77 +1475,20 @@ namespace OpenMS
       windows_total += 1 + static_cast<int>(fill.size());
       out.commands.push_back(cmd);
     };
-    if (yield_gate && yield_gate->rank_by == YieldRank::Yield)
+    // Strongest labelled fragment first; one whose anchor charge fails the SNR test (or is a window of an earlier MS3)
+    // hands its place to the next.
+    for (const Ms3Target& candidate : candidates)
     {
-      // ADR-0069 (amended): every labelled fragment is walked first, then the buyable ones are taken by predicted
-      // bond yield, highest first (stable: equal yields keep the strongest-first order), up to n.
-      struct Buyable
-      {
-        Ms3Target target;
-        double snr = 0.0;
-        double e = 0.0;
-      };
-      std::vector<Buyable> buyable;
-      for (const Ms3Target& candidate : candidates)
-      {
-        Buyable b;
-        b.target = candidate;
-        bool any_snr = false;
-        const bool bought = walkCharges(candidate, b.target, b.snr, b.e, any_snr);
-        if (any_snr) ++eligible;   // eligible counts fragments with an SNR-positive charge, as without the gate
-        if (bought) buyable.push_back(b);
-        else yield_refused = yield_refused || any_snr;
-      }
-      std::stable_sort(buyable.begin(), buyable.end(), [](const Buyable& a, const Buyable& b) { return a.e > b.e; });
-      for (const Buyable& b : buyable)
-      {
-        if (static_cast<int>(out.commands.size()) >= n) break;
-        if (used.count(keyOf(b.target)) == 0)
-        {
-          buy(b.target, b.snr);
-          continue;
-        }
-        // ADR-0080: its charge became a window of an earlier MS3: the fragment is walked again, skipping used peaks,
-        // and keeps its place (never reached at sps_windows 1). It was counted eligible already.
-        Ms3Target t = b.target;
-        double snr = 0.0, e = 0.0;
-        bool any_snr = false;
-        if (walkCharges(b.target, t, snr, e, any_snr)) buy(t, snr);
-      }
+      if (static_cast<int>(out.commands.size()) >= n) break;
+      const Ms3Target& t = candidate;
+      if (used.count(keyOf(t)) != 0) continue;   // ADR-0080: a window of an earlier MS3, as if it had failed
+      const double snr = windowSnrOf(t);
+      if (!(snr > 1.0)) continue;
+      ++eligible;
+      buy(t, snr);
     }
-    else
-    {
-      for (const Ms3Target& candidate : candidates)
-      {
-        if (static_cast<int>(out.commands.size()) >= n) break;
-        Ms3Target t = candidate;
-        double snr = 0.0;
-        if (!yield_gate)
-        {
-          if (used.count(keyOf(t)) != 0) continue;   // ADR-0080: a window of an earlier MS3, as if it had failed
-          snr = windowSnrOf(t);
-          if (!(snr > 1.0)) continue;
-          ++eligible;
-        }
-        else
-        {
-          // rank_by intensity: strongest fragment first; a refused fragment hands its place to the next.
-          bool any_snr = false;
-          double e = 0.0;
-          const bool bought = walkCharges(candidate, t, snr, e, any_snr);
-          if (any_snr) ++eligible;   // eligible counts fragments with an SNR-positive charge, as without the gate
-          if (!bought)
-          {
-            yield_refused = yield_refused || any_snr;
-            continue;
-          }
-        }
-        buy(t, snr);
-      }
-    }
-    // Nothing bought: yield_refused when the quantification yield gate refused an eligible fragment (ADR-0069), else no
-    // labelled fragment was eligible.
-    out.outcome = !out.commands.empty() ? "bought" : (yield_refused ? "yield_refused" : "no_labelled_fragment");
+    // Nothing bought: no labelled fragment was eligible.
+    out.outcome = !out.commands.empty() ? "bought" : "no_labelled_fragment";
     // ADR-0080: a peak that passed its tests and isolated nothing had no room (or, last, overlapped every MS3 it met).
     for (QuantPoolRow& r : out.pool_rows)
       if (r.status == "candidate") r.status = "no_room";
@@ -1595,26 +1502,6 @@ namespace OpenMS
     return out;
   }
 
-  namespace
-  {
-    /// ADR-0079: stamp the tracking ids of a target's sent commands on its ms3_gate.tsv rows, each command on the row of
-    /// its CE variant (matched by the MS3 stage's collision energy: a sweep may send its grid in another order).
-    void markWitnessSent(WitnessGate& wg, const Ms3Target& target, const std::vector<ScanCommand>& sent)
-    {
-      for (const ScanCommand& cmd : sent)
-      {
-        const double ce = cmd.num_stages >= 2 ? cmd.stages[1].collision_energy : -1.0;
-        for (WitnessRecord& r : wg.records)
-        {
-          if (r.ion_type != target.ion_type || r.ion_index != target.ion_index || !r.tracking_id.empty()) continue;
-          if (r.cmd.num_stages >= 2 && r.cmd.stages[1].collision_energy != ce) continue;
-          r.tracking_id = ScanCommandQueue::encode(cmd.scan_id);
-          break;
-        }
-      }
-    }
-  } // namespace
-
   Exploration::NextLevelResult Exploration::dispatchFromModel(int precursor_id, const DeconvolvedSpectrum& result,
       double faims_cv, ScanCommandQueue& queue, const ScanCommand* ms_ctx, ProteoformTracker* tracker,
       MS3FragmentMatcher::ProteoformContext proto_ctx, const ScanConfig& next_scan_config, int charge_floor,
@@ -1622,6 +1509,28 @@ namespace OpenMS
   {
     NextLevelResult nlr;
     nlr.proteoform_sequence = proteoform_sequence;
+    // ADR-0082: with a send gate, every MS3 built below is registered with the queue's gate before the caller pushes it --
+    // its 30 plan inputs (the command's own cells, the parent's logged rows, the last MS1), the survey kind its send-time
+    // peak features read, the plan time and the MS1 count, the unit and, for a CE sweep, the group and the variant's
+    // place. plan_pos is assigned by the queue, in this registration (= push) order.
+    auto registerGate = [&](const ScanCommand& c, int sweep_group_id, int variant) {
+      if (witness_ctx == nullptr || ms_ctx == nullptr) return;
+      Ms3GatePlan plan;
+      plan.ms3_proteoform = queue.peekMS3Proteoform(c.scan_id);
+      plan.raw = witnessPlanRaw(c, plan.ms3_proteoform, *witness_ctx);
+      plan.plan_ts = witness_ctx->plan_ts;
+      plan.ms1_resolved_at_plan = witness_ctx->ms1_resolved_at_plan;
+      plan.kind = witness_ctx->buffer_kind;
+      plan.mass = witness_ctx->mass_ms2;
+      plan.precursor_id = precursor_id;
+      plan.parent_id = ScanCommandQueue::encode(ms_ctx->scan_id);
+      plan.survey_id = witness_ctx->survey_id;
+      plan.last_ms1_id = witness_ctx->last_ms1_id;
+      plan.last_ms1_ts = witness_ctx->last_ms1_ts;
+      plan.sweep_group_id = sweep_group_id;
+      plan.variant = variant;
+      queue.registerMs3Gate(c.scan_id, std::move(plan));
+    };
 
     const ProteoformModel* model = (tracker != nullptr && next_level >= 3 && ms_ctx != nullptr)
         ? tracker->getModel(precursor_id) : nullptr;
@@ -1661,70 +1570,7 @@ namespace OpenMS
         gate.charge_floor = charge_floor;
         gate.max_targets = config_.characterization().max_targets;
       }
-      // ADR-0069: the yield gate, governed or not. Ungoverned, the gate has no snapshot and no spectrum, so the plan gains
-      // only the isolatable / charge-floor tests in the charge walk (the skips below then never fire) and the yield test.
-      const bool yield_gated = config_.characterization().yield_gate.has_value();
-      if (yield_gated)
-      {
-        gate.yield = &*config_.characterization().yield_gate;
-        gate.ms_ctx = ms_ctx;   // stage 0 of every MS3 buildMS3 makes below
-        if (!gov)
-        {
-          gate.charge_floor = charge_floor;
-          gate.max_targets = config_.characterization().max_targets;
-        }
-      }
-
-      // ADR-0079: under model w the plan's W gate, from the plan-level inputs the caller completed. Its candidates'
-      // commands are composed here -- one per CE variant under MS3 exploration -- exactly as the builds below make them,
-      // without a tracking id, so their logged cells are the gate's inputs.
-      if (yield_gated && config_.characterization().yield_gate->model == YieldModel::W && witness_model_ != nullptr
-          && witness_ctx != nullptr)
-      {
-        const YieldGateConfig& yg = *config_.characterization().yield_gate;
-        nlr.witness = std::make_shared<WitnessGate>();
-        WitnessGate& wg = *nlr.witness;
-        wg.model = witness_model_;
-        wg.threshold = yg.threshold;
-        wg.apply = yg.apply;
-        wg.rank_by_w = (yg.rank_by == YieldRank::Yield);
-        wg.max_targets = config_.level(2).max_targets;
-        wg.ctx = *witness_ctx;
-        std::vector<ScanConfig> variant_configs;
-        if (config_.hasExploration(next_level))
-        {
-          // initiate's grid: the level's first scan with its overrides, one config per variant (CE, reaction time,
-          // activation), in grid order.
-          const auto& lcfg = config_.level(next_level);
-          ScanConfig base = lcfg.scans[0];
-          base.applyOverrides(lcfg.overrides);
-          for (const VariantParams& vp : buildVariants_(lcfg, base))
-          {
-            ScanConfig vc = base;
-            vc.collision_energy = static_cast<int>(vp.collision_energy);
-            vc.reaction_time = vp.reaction_time;
-            vc.activation = vp.activation;
-            variant_configs.push_back(vc);
-          }
-        }
-        else
-          variant_configs.push_back(next_scan_config);
-        const ScanCommand parent = *ms_ctx;
-        wg.compose = [&queue, parent, variant_configs, proto_ctx](const WitnessCandidate& c) {
-          std::vector<std::pair<ScanCommand, std::string>> out;
-          for (const ScanConfig& vc : variant_configs)
-          {
-            ScanCommandQueue::ComposedMS3 m = queue.composeMS3(parent, vc, c.frag_mz, std::abs(c.charge), c.iso_width,
-                                                                 parent.scan_id, c.ion_type.empty() ? '\0' : c.ion_type[0],
-                                                                 c.ion_index, 1, c.stage1_scores, &c.stage0_params, proto_ctx);
-            out.emplace_back(m.cmd, m.ms3_proteoform);
-          }
-          return out;
-        };
-        gate.witness = nlr.witness.get();
-      }
-
-      auto targets = tracker->planNextScans(precursor_id, (gov || yield_gated) ? &gate : nullptr);
+      auto targets = tracker->planNextScans(precursor_id, gov ? &gate : nullptr);
       // characterization.order: under "random" the plan's MS3 are sent in one reproducible permutation, drawn from the
       // dispatching scan's id. Only the send order changes: the plan above (its targets, slots and stamps) is made.
       if (config_.characterization().send_order == Ms3SendOrder::Random && targets.size() > 1)
@@ -1822,11 +1668,14 @@ namespace OpenMS
           auto sub_cmds = initiate(next_level, frag_pg, frag_charge, queue, &result.getOriginalSpectrum(), ms_ctx,
                                    ion_type, target.ion_index, proto_ctx, target.stage1_scores, &target.stage0_params,
                                    &target.notches);
-          // ADR-0079: one verdict per target -- every variant carries the target's W.
-          if (target.witness_w >= 0.0)
-            for (ScanCommand& sc : sub_cmds) sc.witness_probability = target.witness_w;
-          if (nlr.witness) markWitnessSent(*nlr.witness, target, sub_cmds);
           logMods(target, sub_cmds);
+          // ADR-0082 d.6: the sweep is one unit of the send gate, decided at the first variant the drain takes.
+          if (!sub_cmds.empty())
+          {
+            const auto v = variant_tracking_map_.find(sub_cmds.front().scan_id);
+            const int group_id = v != variant_tracking_map_.end() ? v->second.group_id : 0;
+            for (size_t k = 0; k < sub_cmds.size(); ++k) registerGate(sub_cmds[k], group_id, static_cast<int>(k));
+          }
           if (gov)
           {
             if (!sub_cmds.empty()) gov->items.push_back(makeItem(target, frag_charge, sub_cmds));   // one group, one item
@@ -1876,9 +1725,6 @@ namespace OpenMS
                                            ion_type, target.ion_index, 1, target.stage1_scores, &target.stage0_params,
                                            proto_ctx, &target.notches);
           cmd.faims_cv = faims_cv;
-          // ADR-0079: the W the gate sent this target at (-1: no W gate).
-          if (target.witness_w >= 0.0) cmd.witness_probability = target.witness_w;
-          if (nlr.witness) markWitnessSent(*nlr.witness, target, {cmd});
 
           // Item 2: stamp the MS3 fragment-window SNR onto the command before push (same inputs/formula
           // as the legacy direct path — computed over the MS2 source spectrum).
@@ -1894,6 +1740,7 @@ namespace OpenMS
           EventLine() << "[TRACK-CREATE] id=" << id_str
                     << " ms_level=" << next_level << " type=next_level";
           logMods(target, {cmd});
+          registerGate(cmd, 0, -1);   // ADR-0082: a single MS3, decided at its own dequeue
 
           if (gov)
             gov->items.push_back(makeItem(target, frag_charge, {cmd}));   // one command, one item (separate: per charge)

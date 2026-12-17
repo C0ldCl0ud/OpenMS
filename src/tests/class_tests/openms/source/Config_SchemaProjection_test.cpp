@@ -1907,214 +1907,128 @@ END_SECTION
 #undef MS2_RESCUE
 
 // ---------------------------------------------------------------------------------------------
-// ADR-0069: the two MS3 yield gate blocks. Absent or null: no gate. Present: every key optional, defaulting to threshold 1
-// and the core-5 coefficients; a present key must be a finite number and the threshold above 0; an unknown key throws.
-// The quantification gate set while quantification screens at MS2 only is accepted with a [CONFIG-WARN].
-START_SECTION(yield_gate_parses_defaults_and_rejects)
-{
-  const std::string ms3 = R"(, "ms3": { "analyzer": "Orbitrap", "activation": "CID", "collision_energy": 35 })";
-  auto charCfg = [&ms3](const std::string& gate) {
-    return cfgJson("", R"("identification": { "reference": { "sequence": "PEPTIDEK" }, "characterization": { "mode": "fragments")"
-                           + (gate.empty() ? std::string() : ", " + gate) + R"( } },)", ms3);
-  };
-  // Absent and null: no gate.
-  TEST_EQUAL(Config(charCfg("")).characterization().yield_gate.has_value(), false)
-  TEST_EQUAL(Config(charCfg(R"("yield_gate": null)")).characterization().yield_gate.has_value(), false)
-  // Empty: the gate on at its defaults.
-  {
-    Config c(charCfg(R"("yield_gate": {})"));
-    TEST_EQUAL(c.characterization().yield_gate.has_value(), true)
-    const YieldGateConfig& g = *c.characterization().yield_gate;
-    TEST_REAL_SIMILAR(g.threshold, 1.0)
-    TEST_REAL_SIMILAR(g.coefficients.intercept, -31.632174)
-    TEST_REAL_SIMILAR(g.coefficients.fragment_intensity, 1.529105)
-    TEST_REAL_SIMILAR(g.coefficients.precursor_intensity, 0.474888)
-    TEST_REAL_SIMILAR(g.coefficients.precursor_charge, -0.105683)
-    TEST_REAL_SIMILAR(g.coefficients.mass_ratio, -2.766660)
-    TEST_REAL_SIMILAR(g.coefficients.fragment_iso_cos, 21.747494)
-    TEST_EQUAL((int)g.rank_by, (int)YieldRank::Yield)
-  }
-  // rank_by: null is yield; "intensity" parses; anything else is refused, case included.
-  TEST_EQUAL((int)Config(charCfg(R"("yield_gate": { "rank_by": null })")).characterization().yield_gate->rank_by, (int)YieldRank::Yield)
-  TEST_EQUAL((int)Config(charCfg(R"("yield_gate": { "rank_by": "yield" })")).characterization().yield_gate->rank_by, (int)YieldRank::Yield)
-  TEST_EQUAL((int)Config(charCfg(R"("yield_gate": { "rank_by": "intensity" })")).characterization().yield_gate->rank_by,
-             (int)YieldRank::Intensity)
-  for (const std::string bad : {"\"Intensity\"", "\"e\"", "1"})
-    TEST_EQUAL(contains(refineMessage(charCfg(R"("yield_gate": { "rank_by": )" + bad + " }")),
-                        "identification.characterization.yield_gate.rank_by must be \"yield\" or \"intensity\""), true)
-  // Authored: every key reaches the struct; a null key keeps its default.
-  {
-    Config c(charCfg(R"("yield_gate": { "threshold": 6, "intercept": -30.0, "fragment_intensity": 1.5, "precursor_intensity": 0.5, "precursor_charge": -0.1, "mass_ratio": -2.5, "fragment_iso_cos": null })"));
-    const YieldGateConfig& g = *c.characterization().yield_gate;
-    TEST_REAL_SIMILAR(g.threshold, 6.0)
-    TEST_REAL_SIMILAR(g.coefficients.intercept, -30.0)
-    TEST_REAL_SIMILAR(g.coefficients.fragment_intensity, 1.5)
-    TEST_REAL_SIMILAR(g.coefficients.precursor_intensity, 0.5)
-    TEST_REAL_SIMILAR(g.coefficients.precursor_charge, -0.1)
-    TEST_REAL_SIMILAR(g.coefficients.mass_ratio, -2.5)
-    TEST_REAL_SIMILAR(g.coefficients.fragment_iso_cos, 21.747494)
-  }
-  // Refused, with the key's path in the message.
-  TEST_EQUAL(contains(refineMessage(charCfg(R"("yield_gate": { "threshold": 0 })")),
-                      "identification.characterization.yield_gate.threshold must be > 0"), true)
-  TEST_EQUAL(contains(refineMessage(charCfg(R"("yield_gate": { "threshold": -1 })")),
-                      "identification.characterization.yield_gate.threshold must be > 0"), true)
-  TEST_EQUAL(contains(refineMessage(charCfg(R"("yield_gate": { "threshold": "1" })")),
-                      "identification.characterization.yield_gate.threshold must be a finite number"), true)
-  TEST_EQUAL(contains(refineMessage(charCfg(R"("yield_gate": { "intercept": true })")),
-                      "identification.characterization.yield_gate.intercept must be a finite number"), true)
-  TEST_EQUAL(contains(refineMessage(charCfg(R"("yield_gate": 1)")),
-                      "identification.characterization.yield_gate must be an object"), true)
-  {
-    const std::string msg = refineMessage(charCfg(R"("yield_gate": { "treshold": 1 })"));
-    TEST_EQUAL(contains(msg, "unknown key(s) in 'identification.characterization.yield_gate'"), true)
-    TEST_EQUAL(contains(msg, "treshold"), true)
-  }
-
-  // The quantification gate: the same block, its own path.
-  TEST_EQUAL(Config(q3Cfg(R"("scan": "ms3")")).quantification().ms3_yield_gate.has_value(), false)
-  TEST_EQUAL(Config(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": null)")).quantification().ms3_yield_gate.has_value(), false)
-  {
-    Config c(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": { "threshold": 0.5, "intercept": -29.0 })"));
-    TEST_EQUAL(c.quantification().ms3_yield_gate.has_value(), true)
-    TEST_REAL_SIMILAR(c.quantification().ms3_yield_gate->threshold, 0.5)
-    TEST_REAL_SIMILAR(c.quantification().ms3_yield_gate->coefficients.intercept, -29.0)
-    TEST_REAL_SIMILAR(c.quantification().ms3_yield_gate->coefficients.fragment_iso_cos, 21.747494)
-    // One gate does not set the other.
-    TEST_EQUAL(c.characterization().yield_gate.has_value(), false)
-    TEST_EQUAL((int)c.quantification().ms3_yield_gate->rank_by, (int)YieldRank::Yield)
-  }
-  TEST_EQUAL((int)Config(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": { "rank_by": "intensity" })")).quantification().ms3_yield_gate->rank_by,
-             (int)YieldRank::Intensity)
-  TEST_EQUAL(contains(refineMessage(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": { "rank_by": "Intensity" })")),
-                      "quantification.ms3_yield_gate.rank_by must be \"yield\" or \"intensity\""), true)
-  TEST_EQUAL(contains(refineMessage(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": { "threshold": 0 })")),
-                      "quantification.ms3_yield_gate.threshold must be > 0"), true)
-  TEST_EQUAL(contains(refineMessage(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": { "slope": 1 })")),
-                      "unknown key(s) in 'quantification.ms3_yield_gate'"), true)
-  // Set under scan ms2: accepted, and warned about, because no quantification MS3 exists for it to gate.
-  TEST_EQUAL(contains(loadAndCapture(quantCfg(R"("ms3_yield_gate": {})")),
-                      "[CONFIG-WARN] quantification.ms3_yield_gate is set but quantification.scan is \"ms2\""), true)
-  TEST_EQUAL(contains(loadAndCapture(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": {})")), "ms3_yield_gate"), false)
-}
-END_SECTION
-
-// ---------------------------------------------------------------------------------------------
-// ADR-0076: yield_gate.model. The W gate's configuration: a probability threshold the method must state, a run length,
-// coefficients read and unused, the value refused when misspelt, the quantification block too, and no multiplexing.
+// ADR-0082: identification.characterization.yield_gate, the MS3 send gate. Absent or null: no gate. Present: `thresholds`
+// is required (1-10 values in [0, 1)), `live_calibration` a boolean (absent or null: true). The keys of the gates it
+// replaces (ADR-0069's bond yield, ADR-0079's planning-time W) and quantification.ms3_yield_gate are refused with a
+// migration message.
 const std::string kWMs3 = R"(, "ms3": { "analyzer": "Orbitrap", "activation": "CID", "collision_energy": 35 })";
-// A characterization gate block `gate`, with global.duration `duration` (empty = no global block), characterization keys
-// `charact_extra` and precursor_selection keys `precursor_extra`.
-auto wCfg = [&kWMs3](const std::string& gate, const std::string& duration = "60", const std::string& charact_extra = "",
-               const std::string& precursor_extra = "") {
-  const std::string global = duration.empty() ? std::string() : R"("global": { "duration": )" + duration + " }, ";
+// A characterization gate block `gate`, characterization keys `charact_extra` and precursor_selection keys
+// `precursor_extra`.
+auto wCfg = [&kWMs3](const std::string& gate, const std::string& charact_extra = "", const std::string& precursor_extra = "") {
   return cfgJson(precursor_extra,
-                 global + R"("identification": { "reference": { "sequence": "PEPTIDEK" }, "characterization": { "mode": "fragments", )"
+                 R"("identification": { "reference": { "sequence": "PEPTIDEK" }, "characterization": { "mode": "fragments", )"
                      + charact_extra + R"("yield_gate": )" + gate + R"( } },)",
                  kWMs3);
 };
 
-START_SECTION(w_needs_a_threshold_in_0_1)
+START_SECTION(yield_gate_parses_thresholds_and_live_calibration)
 {
+  // Absent and null: no gate.
+  TEST_EQUAL(Config(cfgJson("", R"("identification": { "reference": { "sequence": "PEPTIDEK" }, "characterization": { "mode": "fragments" } },)",
+                            kWMs3)).characterization().yield_gate.has_value(), false)
+  TEST_EQUAL(Config(wCfg("null")).characterization().yield_gate.has_value(), false)
+  // The coverage operating point: every value reaches the struct, in order; live_calibration defaults to true.
   {
-    Config c(wCfg(R"({ "model": "w", "threshold": 0.835 })"));
+    Config c(wCfg(R"({ "thresholds": [0.0, 0.4, 0.4] })"));
     TEST_EQUAL(c.characterization().yield_gate.has_value(), true)
-    TEST_EQUAL((int)c.characterization().yield_gate->model, (int)YieldModel::W)
-    TEST_REAL_SIMILAR(c.characterization().yield_gate->threshold, 0.835)
-    TEST_EQUAL((int)c.characterization().yield_gate->rank_by, (int)YieldRank::Yield)
+    const YieldGateConfig& g = *c.characterization().yield_gate;
+    TEST_EQUAL(g.thresholds.size(), 3)
+    ABORT_IF(g.thresholds.size() != 3)
+    TEST_REAL_SIMILAR(g.thresholds[0], 0.0)
+    TEST_REAL_SIMILAR(g.thresholds[1], 0.4)
+    TEST_REAL_SIMILAR(g.thresholds[2], 0.4)
+    TEST_EQUAL(g.live_calibration, true)
   }
-  // No threshold, or a null one: refused, never defaulted to bond_yield's 1 (which no W reaches).
-  TEST_EQUAL(contains(refineMessage(wCfg(R"({ "model": "w" })")),
-                      "identification.characterization.yield_gate.threshold is required under model \"w\""), true)
-  TEST_EQUAL(contains(refineMessage(wCfg(R"({ "model": "w", "threshold": null })")),
-                      "identification.characterization.yield_gate.threshold is required under model \"w\""), true)
-  // Outside (0, 1), including the C# layer's default of 1.
-  for (const std::string bad : {"0", "1", "1.5", "-0.2"})
-    TEST_EQUAL(contains(refineMessage(wCfg(R"({ "model": "w", "threshold": )" + bad + " }")),
-                        "threshold must be a witness probability in (0, 1)"), true)
-  // bond_yield keeps ADR-0069's rule and default.
-  TEST_REAL_SIMILAR(Config(wCfg(R"({ "model": "bond_yield" })")).characterization().yield_gate->threshold, 1.0)
-  TEST_EQUAL((int)Config(wCfg(R"({ "model": "bond_yield" })")).characterization().yield_gate->model, (int)YieldModel::BondYield)
-  TEST_EQUAL((int)Config(wCfg(R"({ "model": null })")).characterization().yield_gate->model, (int)YieldModel::BondYield)
-  TEST_EQUAL((int)Config(wCfg("{}")).characterization().yield_gate->model, (int)YieldModel::BondYield)
+  // The ambiguity operating point, live_calibration written both ways and null.
+  {
+    Config c(wCfg(R"({ "thresholds": [0.0, 0.7], "live_calibration": false })"));
+    TEST_EQUAL(c.characterization().yield_gate->thresholds.size(), 2)
+    TEST_EQUAL(c.characterization().yield_gate->live_calibration, false)
+  }
+  TEST_EQUAL(Config(wCfg(R"({ "thresholds": [0.0], "live_calibration": true })")).characterization().yield_gate->live_calibration, true)
+  TEST_EQUAL(Config(wCfg(R"({ "thresholds": [0.0], "live_calibration": null })")).characterization().yield_gate->live_calibration, true)
+  for (const std::string bad : {"\"false\"", "0", "1", "[]"})
+    TEST_EQUAL(contains(refineMessage(wCfg(R"({ "thresholds": [0.0], "live_calibration": )" + bad + " }")),
+                        "identification.characterization.yield_gate.live_calibration must be true or false"), true)
 }
 END_SECTION
 
-START_SECTION(w_ignores_coefficients)
+START_SECTION(yield_gate_thresholds_required_and_in_range)
 {
-  // Accepted and parsed (so a method can switch model back), and unused by the W gate.
-  Config c(wCfg(R"({ "model": "w", "threshold": 0.5, "intercept": -30.0, "fragment_iso_cos": 20.0 })"));
-  TEST_EQUAL((int)c.characterization().yield_gate->model, (int)YieldModel::W)
-  TEST_REAL_SIMILAR(c.characterization().yield_gate->coefficients.intercept, -30.0)
-  TEST_REAL_SIMILAR(c.characterization().yield_gate->coefficients.fragment_iso_cos, 20.0)
-}
-END_SECTION
-
-START_SECTION(unknown_model_refused)
-{
-  for (const std::string bad : {"\"W\"", "\"witness\"", "\"bond-yield\"", "1", "true"})
-    TEST_EQUAL(contains(refineMessage(wCfg(R"({ "model": )" + bad + R"(, "threshold": 0.5 })")),
-                        "identification.characterization.yield_gate.model must be \"bond_yield\" or \"w\""), true)
-}
-END_SECTION
-
-START_SECTION(w_in_quant_block)
-{
-  // IDENT_TH's text (the macro is #undef'd before this section).
-  const std::string ident = std::string(R"("global": { "duration": 60 }, )")
-                            + R"("identification": { "reference": { "sequence": "PEPTCIDEK" }, "threshold": 10 },)";
-  // ADR-0079: W predicts that an MS3 shows a bond of its target fragment, not reporter quality: model w is refused in
-  // the quantification block; bond_yield stays.
-  TEST_EQUAL(contains(refineMessage(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": { "model": "w", "threshold": 0.5 })", ident)),
-                      "quantification.ms3_yield_gate cannot use model \"w\""), true)
-  TEST_EQUAL(Config(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": { "model": "bond_yield" })", ident)).quantification().ms3_yield_gate.has_value(),
+  // Required: absent or null is refused, never defaulted.
+  TEST_EQUAL(contains(refineMessage(wCfg("{}")), "identification.characterization.yield_gate.thresholds is required"), true)
+  TEST_EQUAL(contains(refineMessage(wCfg(R"({ "thresholds": null })")), "identification.characterization.yield_gate.thresholds is required"),
              true)
+  // An array of 1-10 numbers.
+  for (const std::string bad : {"[]", "0.5", "\"0.5\"", "{}", "[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"})
+    TEST_EQUAL(contains(refineMessage(wCfg(R"({ "thresholds": )" + bad + " }")),
+                        "identification.characterization.yield_gate.thresholds must be an array of 1-10 numbers"), true)
+  TEST_EQUAL(Config(wCfg(R"({ "thresholds": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] })")).characterization().yield_gate->thresholds.size(), 10)
+  // Each value in [0, 1): 0 and just under 1 load; 1, a negative, a string and null are refused.
+  TEST_REAL_SIMILAR(Config(wCfg(R"({ "thresholds": [0.999] })")).characterization().yield_gate->thresholds[0], 0.999)
+  for (const std::string bad : {"[1.0]", "[1.5]", "[-0.1]", "[0.0, 1]", "[\"0.4\"]", "[null]"})
+    TEST_EQUAL(contains(refineMessage(wCfg(R"({ "thresholds": )" + bad + " }")),
+                        "identification.characterization.yield_gate.thresholds values must be numbers in [0, 1)"), true)
+  // The block itself must be an object; an unknown key is refused by name.
+  TEST_EQUAL(contains(refineMessage(wCfg("1")), "identification.characterization.yield_gate must be an object"), true)
+  {
+    const std::string msg = refineMessage(wCfg(R"({ "thresholds": [0.0], "treshold": 1 })"));
+    TEST_EQUAL(contains(msg, "unknown key(s) in 'identification.characterization.yield_gate'"), true)
+    TEST_EQUAL(contains(msg, "treshold"), true)
+  }
 }
 END_SECTION
 
-START_SECTION(w_refuses_multiplexed)
+// FAILS UNDER: an old key silently ignored (a method written for the bond yield or package 17 would load under W8).
+START_SECTION(yield_gate_old_keys_refused)
 {
-  const std::string gate = R"({ "model": "w", "threshold": 0.5 })";
-  TEST_EQUAL(contains(refineMessage(wCfg(gate, "60", R"("fragment_charges": "multiplexed", )")),
+  for (const std::string old : {R"("model": "w")", R"("model": "bond_yield")", R"("threshold": 0.5)", R"("intercept": -30.0)",
+                                 R"("fragment_intensity": 1.5)", R"("precursor_intensity": 0.5)", R"("precursor_charge": -0.1)",
+                                 R"("mass_ratio": -2.5)", R"("fragment_iso_cos": 20.0)", R"("rank_by": "yield")",
+                                 R"("apply": false)"})
+  {
+    const std::string msg = refineMessage(wCfg(R"({ "thresholds": [0.0], )" + old + " }"));
+    TEST_EQUAL(contains(msg, "is removed (ADR-0082)"), true)
+    TEST_EQUAL(contains(msg, "\"thresholds\""), true)   // the migration names the new key
+  }
+  // Without thresholds, an old key is still refused as removed (its message, not "thresholds is required").
+  TEST_EQUAL(contains(refineMessage(wCfg(R"({ "model": "w", "threshold": 0.5 })")), "is removed (ADR-0082)"), true)
+  // A null old key is no value: accepted.
+  TEST_EQUAL(Config(wCfg(R"({ "thresholds": [0.0], "model": null, "threshold": null })")).characterization().yield_gate.has_value(), true)
+}
+END_SECTION
+
+// FAILS UNDER: the quantification gate parsed or silently ignored (the 'Q' MS3 is ungated, ADR-0082 d.1).
+START_SECTION(quant_ms3_yield_gate_refused)
+{
+  TEST_EQUAL(contains(refineMessage(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": {})")), "quantification.ms3_yield_gate is removed (ADR-0082)"),
+             true)
+  TEST_EQUAL(contains(refineMessage(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": { "threshold": 0.5 })")),
+                      "quantification.ms3_yield_gate is removed (ADR-0082)"), true)
+  TEST_EQUAL(contains(refineMessage(quantCfg(R"("ms3_yield_gate": {})")), "quantification.ms3_yield_gate is removed (ADR-0082)"), true)
+  // Null is no block: accepted, with no warning about it.
+  TEST_EQUAL(Config(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": null)")).quantification().readsAtMs3(), true)
+  TEST_EQUAL(contains(loadAndCapture(q3Cfg(R"("scan": "ms3", "ms3_yield_gate": null)")), "ms3_yield_gate"), false)
+}
+END_SECTION
+
+// ADR-0082 d.8: the scope W8 was fitted in. Refused at load: precursor or fragment charges other than single, modes
+// exhaustive and discriminating, an MS3 activation other than CID. Not refused any more: the order random and interleaved
+// (the plan's order is the send order the gate decides in).
+// FAILS UNDER: a gated method outside the fitted scope evaluated, or a send order refused that the gate now decides in.
+START_SECTION(yield_gate_scope_refusals)
+{
+  const std::string gate = R"({ "thresholds": [0.0, 0.4, 0.4] })";
+  TEST_EQUAL(contains(refineMessage(wCfg(gate, R"("fragment_charges": "multiplexed", )")),
                       "cannot run with identification.characterization.fragment_charges \"multiplexed\""), true)
-  TEST_EQUAL(contains(refineMessage(wCfg(gate, "60", "", R"(, "precursor_charges": "multiplexed")")),
+  TEST_EQUAL(contains(refineMessage(wCfg(gate, R"("fragment_charges": "separate", )")),
+                      "cannot run with identification.characterization.fragment_charges \"separate\""), true)
+  TEST_EQUAL(contains(refineMessage(wCfg(gate, "", R"(, "precursor_charges": "multiplexed")")),
                       "cannot run with precursor_selection.precursor_charges \"multiplexed\""), true)
-  // ADR-0079: separate is refused too (every recorded target had one charge); single is the fitted mode; bond_yield is
-  // not restricted.
-  TEST_EQUAL(contains(refineMessage(wCfg(gate, "60", R"("fragment_charges": "separate", )")),
-                      "cannot run with identification.characterization.fragment_charges"), true)
-  TEST_EQUAL(Config(wCfg(gate, "60", R"("fragment_charges": "single", )")).characterization().yield_gate.has_value(), true)
-  TEST_EQUAL(Config(wCfg(R"({ "model": "bond_yield" })", "60", R"("fragment_charges": "multiplexed", )"))
-                 .characterization().yield_gate.has_value(), true)
-}
-END_SECTION
-
-// ADR-0076: W's x_rank is an MS3's position in the order its plan is sent, so under model w the characterization plan
-// must be sent as ranked: order random or interleaved is refused; ranked (and absent) is accepted, and bond_yield keeps
-// both orders.
-// FAILS UNDER: a W-gated plan sent in another order than its ranks were computed at.
-START_SECTION(w_refuses_reordered_sends)
-{
-  const std::string gate = R"({ "model": "w", "threshold": 0.5 })";
-  for (const std::string order : {"random", "interleaved"})
-    TEST_EQUAL(contains(refineMessage(wCfg(gate, "60", R"("order": ")" + order + R"(", )")),
-                        "identification.characterization.order must be \"ranked\" under a yield gate with model \"w\""),
-               true)
-  TEST_EQUAL(Config(wCfg(gate, "60", R"("order": "ranked", )")).characterization().yield_gate.has_value(), true)
-  TEST_EQUAL(Config(wCfg(R"({ "model": "bond_yield" })", "60", R"("order": "random", )")).characterization().yield_gate.has_value(),
-             true)
-}
-END_SECTION
-
-// ADR-0079: W was fitted on b / y MS3 of the mapped fragments, coverage and ambiguity planners, an HCD first stage and a CID
-// MS3 stage. Every method that can make another MS3 under model w is refused at load; the three fitted objectives load.
-// FAILS UNDER: a W-gated plan of exhaustive or discriminating targets, or of another activation, evaluated.
-START_SECTION(w_refuses_unvalidated_modes)
-{
-  const std::string gate = R"({ "model": "w", "threshold": 0.5 })";
+  TEST_EQUAL(Config(wCfg(gate, R"("fragment_charges": "single", )")).characterization().yield_gate.has_value(), true)
   for (const std::string mode : {"exhaustive", "discriminating"})
   {
-    const std::string cfg = cfgJson("", R"("global": { "duration": 60 }, "identification": { "reference": { "sequence": "PEPTIDEK" }, )"
+    const std::string cfg = cfgJson("", R"("identification": { "reference": { "sequence": "PEPTIDEK" }, )"
                                           + std::string(mode == "discriminating" ? R"("method": "refine", )" : "")
                                           + R"("characterization": { "mode": ")" + mode + R"(", "yield_gate": )" + gate + R"( } },)",
                                     kWMs3);
@@ -2122,29 +2036,17 @@ START_SECTION(w_refuses_unvalidated_modes)
   }
   for (const std::string mode : {"fragments", "coverage", "ambiguity"})
   {
-    const std::string cfg = cfgJson("", R"("global": { "duration": 60 }, "identification": { "reference": { "sequence": "PEPTIDEK" }, )"
+    const std::string cfg = cfgJson("", R"("identification": { "reference": { "sequence": "PEPTIDEK" }, )"
                                           R"("characterization": { "mode": ")" + mode + R"(", "yield_gate": )" + gate + R"( } },)",
                                     kWMs3);
     TEST_EQUAL(Config(cfg).characterization().yield_gate.has_value(), true)
   }
-  // The MS3 stage must be CID, the MS2 stage HCD.
   const std::string hcd_ms3 = R"(, "ms3": { "analyzer": "Orbitrap", "activation": "HCD", "collision_energy": 35 })";
   TEST_EQUAL(contains(refineMessage(cfgJson("", R"("identification": { "reference": { "sequence": "PEPTIDEK" }, "characterization": { "mode": "fragments", "yield_gate": )"
                                                     + gate + R"( } },)", hcd_ms3)),
                       "an MS3 activation other than CID"), true)
-  // Model w no longer needs a run length (the engine-state inputs, x_rt_frac among them, are gone).
-  TEST_EQUAL(Config(wCfg(gate, "")).characterization().yield_gate.has_value(), true)
-}
-END_SECTION
-
-// ADR-0079: yield_gate.apply -- the shadow mode of the W gate. Absent: true. A boolean, and a key of model w only.
-START_SECTION(w_apply_flag)
-{
-  TEST_EQUAL(Config(wCfg(R"({ "model": "w", "threshold": 0.5 })")).characterization().yield_gate->apply, true)
-  TEST_EQUAL(Config(wCfg(R"({ "model": "w", "threshold": 0.5, "apply": false })")).characterization().yield_gate->apply, false)
-  TEST_EQUAL(Config(wCfg(R"({ "model": "w", "threshold": 0.5, "apply": true })")).characterization().yield_gate->apply, true)
-  TEST_EQUAL(contains(refineMessage(wCfg(R"({ "model": "w", "threshold": 0.5, "apply": "no" })")), "apply must be true or false"), true)
-  TEST_EQUAL(contains(refineMessage(wCfg(R"({ "model": "bond_yield", "apply": false })")), "apply is a key of model \"w\" only"), true)
+  for (const std::string order : {"ranked", "random", "interleaved"})
+    TEST_EQUAL(Config(wCfg(gate, R"("order": ")" + order + R"(", )")).characterization().yield_gate.has_value(), true)
 }
 END_SECTION
 
