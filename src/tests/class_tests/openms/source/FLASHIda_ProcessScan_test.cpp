@@ -13,6 +13,7 @@
 #include <OpenMS/CONCEPT/ClassTest.h>
 #include <functional>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/EngineClock.h>
+#include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda/Ms3SendGate.h>   // liveW: the send gate's W_live (ADR-0082)
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIda.h>
 #include <OpenMS/ANALYSIS/TOPDOWN/FLASHIdaBridgeFunctions.h>  // the C export ProcessScan (ADR-0051)
 #include "FLASHIda_EventCapture.h"
@@ -36,6 +37,7 @@
 #include <chrono>  // std::chrono::milliseconds
 #include <algorithm>  // std::max
 #include <sstream>    // std::istringstream / std::ostringstream
+#include <iomanip>    // std::setprecision: witness_probability as scan_commands.tsv prints it
 #include <cstdio>     // std::remove
 #include <future>     // std::async / std::future_status -- the drain-blocking pins
 #include <mutex>      // std::unique_lock over FLASHIdaTestAccess::analysisMutex
@@ -5482,14 +5484,34 @@ START_SECTION(send_gate_refusal_takes_the_next_head)
   // The refusal's event, once.
   TEST_EQUAL(r.events.find("[MS3-W] id=" + refused_id + " ") != std::string::npos, true)
   TEST_EQUAL(r.events.find("reason=below_threshold") != std::string::npos, true)
-  // scan_commands.tsv: the W_live that sent each MS3.
+  // scan_commands.tsv: the W_live that sent each MS3 -- its gate row's, which is the hook's W 0.9 shifted by the live
+  // offset d of that decision (ADR-0082 d.9; live_calibration is on by default, so d moves once MS3 outcomes resolve).
+  std::map<std::string, size_t> gate_row;
+  for (size_t i = 0; i < g.rows.size(); ++i) gate_row[g.at(i, "tracking_id")] = i;
+  int live_off = 0, moved = 0;
+  for (size_t i = 1; i < g.rows.size(); ++i)
+  {
+    if (g.at(i, "decision") != "sent") continue;
+    if (std::fabs(g.num(i, "w_live") - Ms3SendGate::liveW(0.9, g.num(i, "d"))) > 1e-12) ++live_off;
+    if (g.num(i, "d") != 0.0) ++moved;
+  }
+  TEST_EQUAL(live_off, 0)
+  TEST_EQUAL(moved > 0, true)   // non-vacuity: the live offset reached a later decision end to end
   const auto cmds = TSVFile::parse(dir + "/scan_commands.tsv");
   int ms3_rows = 0, w_off = 0;
   for (const auto& row : cmds.rows)
   {
     if (cell(cmds, row, "ms_level") != "3") continue;
     ++ms3_rows;
-    if (cell(cmds, row, "witness_probability") != "0.900000") ++w_off;
+    const auto gr = gate_row.find(cell(cmds, row, "tracking_id"));
+    if (gr == gate_row.end())
+    {
+      ++w_off;
+      continue;
+    }
+    std::ostringstream want;
+    want << std::fixed << std::setprecision(6) << g.num(gr->second, "w_live");
+    if (cell(cmds, row, "witness_probability") != want.str()) ++w_off;
   }
   TEST_EQUAL(ms3_rows, static_cast<int>(sent.size()))
   TEST_EQUAL(w_off, 0)
