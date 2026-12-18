@@ -379,7 +379,7 @@ namespace OpenMS
 
     // ---- the MS3 send gate (ADR-0082; inert unless setSendGate was given a gate) ----------------------------------
     /// Attach the send gate FLASHIda owns. Set once, before any thread runs; null = no gate.
-    void setSendGate(const Ms3SendGate* gate) { send_gate_ = gate; }
+    void setSendGate(Ms3SendGate* gate) { send_gate_ = gate; }
 
     /// Register the planned MS3 @p scan_id with the gate, BEFORE it is pushed: its plan-time record, read when the MS3
     /// reaches the head of the queue. Assigns plan.plan_pos: 1 + the MS3 of plan.parent_id registered before it (the
@@ -612,7 +612,7 @@ namespace OpenMS
     void commitMs3_(int scan_id);
 
     // ---- the MS3 send gate (ADR-0082). All guarded by queue_mutex_. ---------------------------------------------
-    const Ms3SendGate* send_gate_ = nullptr;
+    Ms3SendGate* send_gate_ = nullptr;   ///< evaluate and onSent (its leaf mutex, under ours)
     /// Queued (and planned, not yet pushed) gated MS3: scan id -> its plan-time record. Erased at the dequeue (sent or
     /// refused), and wherever a queued command leaves (forgetQueued_, removeQueuedMs3_, a reconciled governed item).
     std::unordered_map<int, Ms3GatePlan> ms3_gate_plans_;

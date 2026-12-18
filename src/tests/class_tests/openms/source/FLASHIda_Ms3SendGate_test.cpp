@@ -14,6 +14,8 @@
 //            pruned surveys of test-data-private/ms3_w_gate_v17 (and the package's send-window supplement) at their
 //            recorded resolve times, and the four queue inputs from the gate's MS1 counter and the queue's plan_pos, against
 //            db27's values in level_b/send_inputs.tsv.gz (12,440 MS3 of 14 LC runs);
+//   level C  the live offset: the gate's d at every decision of level_c/offset_sequences.tsv.gz (23 runs, both outcome
+//            columns), fed through onSent / onOutcome in decision and resolve order, equals k195's d and p_live;
 //   level D  the rule: the gate's threshold-list decision on the W_live sequences of level_d/rule_*.tsv.gz reproduces the
 //            grid rows of the two operating points (level_d/expected.tsv);
 // and the decider's unit cases in the queue (refusal and the next head, the list length, the sweep unit, the governed
@@ -616,6 +618,171 @@ START_SECTION(level_b_send_inputs_equal_db27)
 }
 END_SECTION
 
+// Level C: the live offset. The gate is driven through its own API as the engine drives it -- onSent at each MS3's decision
+// (t_dec, in decision order), onOutcome at each resolve (t_res, in resolve order, strictly before the next decision) -- on
+// every run of level_c/offset_sequences.tsv.gz, for both outcome columns (y: labels C, the coverage grid; y_r9: rule A, the
+// ambiguity grid). The d it holds at each decision, and p_live = liveW(W, d), equal the analysis's (k195_p_live) within
+// 1e-12 (offset_w8.py: the stored values are 16-decimal text).
+START_SECTION(level_c_offset_equals_k195)
+{
+  const Table t = Table::read(kPkg + "level_c/offset_sequences.tsv.gz");
+  TEST_EQUAL(t.rows.empty(), false)
+  std::map<std::string, std::vector<const std::vector<std::string>*>> runs;
+  std::vector<std::string> run_order;
+  for (const auto& r : t.rows)
+  {
+    const std::string run = t.at(r, "run");
+    if (runs.find(run) == runs.end()) run_order.push_back(run);
+    runs[run].push_back(&r);
+  }
+  for (const std::string tag : {std::string(), std::string("_r9")})
+  {
+    double worst_d = 0.0, worst_p = 0.0;
+    size_t rows = 0, fed = 0, seq_off = 0;
+    for (const std::string& run : run_order)
+    {
+      const auto& rs = runs[run];
+      const size_t n = rs.size();
+      std::vector<double> t_dec(n), t_res(n), p(n), y(n);
+      for (size_t k = 0; k < n; ++k)
+      {
+        if (std::stoll(t.at(*rs[k], "seq")) != static_cast<long long>(k)) ++seq_off;
+        t_dec[k] = t.num(*rs[k], "t_dec");
+        t_res[k] = t.num(*rs[k], "t_res");
+        p[k] = t.num(*rs[k], "p_static");
+        y[k] = t.num(*rs[k], "y" + tag);
+      }
+      std::vector<size_t> order(n), by_res(n), rank(n);
+      for (size_t k = 0; k < n; ++k) order[k] = by_res[k] = k;
+      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return t_dec[a] < t_dec[b]; });
+      const auto res_key = [&](size_t k) { return std::isnan(t_res[k]) ? std::numeric_limits<double>::infinity() : t_res[k]; };
+      std::stable_sort(by_res.begin(), by_res.end(), [&](size_t a, size_t b) { return res_key(a) < res_key(b); });
+      for (size_t i = 0; i < n; ++i) rank[order[i]] = i;
+
+      Ms3SendGate gate(nullptr, gateConfig({0.0}));   // live_calibration: its default, true
+      size_t j = 0;
+      for (const size_t k : order)
+      {
+        while (j < n && res_key(by_res[j]) < t_dec[k])
+        {
+          const size_t r = by_res[j++];
+          if (rank[r] >= rank[k] || std::isnan(y[r])) continue;   // not decided before this MS3; no outcome
+          if (gate.onOutcome(static_cast<int>(r) + 1, y[r] == 1.0)) ++fed;
+        }
+        const double d = gate.offset();
+        worst_d = std::max(worst_d, std::fabs(d - t.num(*rs[k], "d" + tag)));
+        worst_p = std::max(worst_p, std::fabs(Ms3SendGate::liveW(p[k], d) - t.num(*rs[k], "p_live" + tag)));
+        gate.onSent(static_cast<int>(k) + 1, p[k], 0);
+        ++rows;
+      }
+    }
+    std::cout << "[W8] level C y" << tag << ": " << rows << " decisions of " << run_order.size() << " runs, " << fed
+              << " outcomes fed; max |d - k195| " << worst_d << ", max |p_live - k195| " << worst_p << std::endl;
+    TEST_EQUAL(seq_off, 0)
+    TEST_EQUAL(rows, t.rows.size())
+    TEST_EQUAL(fed > 0, true)
+    TEST_EQUAL(worst_d <= 1e-12, true)
+    TEST_EQUAL(worst_p <= 1e-12, true)
+  }
+}
+END_SECTION
+
+// The live offset's bookkeeping: only a sent MS3 waits for its outcome; an outcome feeds d once; a sweep's arrived variants
+// resolve at its completion in arrival order (a variant that never arrived feeds nothing); live_calibration false keeps
+// d = 0. The drain registers what it sends, with the static W.
+START_SECTION(live_offset_feeds_sent_outcomes)
+{
+  // The step itself: the prior P = 1 / 0.36, q at the current d.
+  {
+    double d = 0.0, prec = 1.0 / 0.36;
+    const double q = Ms3SendGate::offsetStep(d, prec, 0.25, 1.0);
+    TEST_REAL_SIMILAR(q, 0.25)
+    TEST_REAL_SIMILAR(prec, 1.0 / 0.36 + 0.1875)
+    TEST_REAL_SIMILAR(d, 0.75 / (1.0 / 0.36 + 0.1875))
+    const double d1 = d;
+    const double q2 = Ms3SendGate::offsetStep(d, prec, 0.25, 0.0);   // q at the moved d, not at 0
+    TEST_REAL_SIMILAR(q2, Ms3SendGate::liveW(0.25, d1))
+  }
+  // Regular MS3 and a sweep.
+  {
+    Ms3SendGate gate(nullptr, gateConfig({0.0}));
+    gate.onSent(1, 0.5, 0);
+    gate.onSent(2, 0.5, 0);
+    TEST_EQUAL(gate.onOutcome(99, true).has_value(), false)    // never sent through the gate (a production or Q MS3)
+    const auto u1 = gate.onOutcome(2, true);
+    ABORT_IF(!u1.has_value())
+    TEST_EQUAL(u1->scan_id, 2)
+    TEST_EQUAL(u1->y, 1)
+    TEST_REAL_SIMILAR(u1->q, 0.5)
+    TEST_EQUAL(u1->n, 1)
+    TEST_EQUAL(gate.offset() > 0.0, true)
+    TEST_EQUAL(gate.onOutcome(2, true).has_value(), false)     // once
+    const auto u2 = gate.onOutcome(1, false);
+    ABORT_IF(!u2.has_value())
+    TEST_REAL_SIMILAR(u2->q, Ms3SendGate::liveW(0.5, u1->d))   // the current d
+    TEST_EQUAL(u2->n, 2)
+
+    gate.onSent(11, 0.2, 7);
+    gate.onSent(12, 0.3, 7);
+    gate.onSent(13, 0.4, 7);
+    gate.onSent(21, 0.4, 8);
+    gate.onVariantArrived(13);
+    gate.onVariantArrived(11);   // 12 never arrives
+    std::vector<int> asked;
+    const auto ups = gate.onSweepComplete(7, [&asked](int id) {
+      asked.push_back(id);
+      return id == 11;
+    });
+    TEST_EQUAL(ups.size(), 2)
+    ABORT_IF(ups.size() != 2)
+    TEST_EQUAL(ups[0].scan_id, 13)   // arrival order
+    TEST_EQUAL(ups[0].y, 0)
+    TEST_EQUAL(ups[1].scan_id, 11)
+    TEST_EQUAL(ups[1].y, 1)
+    TEST_EQUAL(asked == std::vector<int>({13, 11}), true)
+    TEST_EQUAL(gate.pendingOutcomes(), 1)   // 12 forgotten with its group; 21 (group 8) still waits
+  }
+  // live_calibration false: nothing waits, d stays 0.
+  {
+    YieldGateConfig cfg = gateConfig({0.0});
+    cfg.live_calibration = false;
+    Ms3SendGate gate(nullptr, cfg);
+    gate.onSent(1, 0.5, 0);
+    TEST_EQUAL(gate.onOutcome(1, true).has_value(), false)
+    TEST_EQUAL(gate.offset(), 0.0)
+  }
+  // The drain: a sent MS3 waits with its static W, a refused one does not; W_live carries d.
+  {
+    const Config cfg{std::string(kMinimalConfig)};
+    ScanCommandQueue q(cfg);
+    Ms3SendGate gate(nullptr, gateConfig({0.5}));
+    q.setSendGate(&gate);
+    const std::map<int, double> w = {{41, 0.2}, {42, 0.8}};
+    FLASHIdaTestAccess::setGateW(gate, [w](int id, double) { return w.at(id); });
+    q.registerMs3Gate(41, planOf("!!(", 3));
+    q.registerMs3Gate(42, planOf("!!)", 4));
+    q.pushAll({ms3Cmd(41), ms3Cmd(42)});
+    const auto c = q.dequeue();
+    ABORT_IF(!c.has_value())
+    TEST_EQUAL(c->scan_id, 42)
+    TEST_EQUAL(gate.pendingOutcomes(), 1)
+    TEST_EQUAL(gate.onOutcome(41, true).has_value(), false)   // refused: feeds nothing
+    const auto u = gate.onOutcome(42, false);
+    ABORT_IF(!u.has_value())
+    TEST_REAL_SIMILAR(u->w_static, 0.8)
+    TEST_EQUAL(gate.offset() < 0.0, true)
+    q.registerMs3Gate(43, planOf("!!*", 5));
+    q.pushAll({ms3Cmd(43)});
+    FLASHIdaTestAccess::setGateW(gate, [](int, double) { return 0.6; });
+    const auto c2 = q.dequeue();
+    ABORT_IF(!c2.has_value())
+    TEST_REAL_SIMILAR(c2->witness_probability, Ms3SendGate::liveW(0.6, gate.offset()))   // W_live = W shifted by d
+    (void)q.takeMs3GateRecords();
+    (void)q.takeMs3Refused();
+  }
+}
+END_SECTION
+
 // Level D: the gate's decision (Ms3SendGate::decide, the one the drain calls), offered each unit's MS3 in send order with
 // the unit's sent count, reproduces sent and kept of both grid rows at both operating points on every run.
 START_SECTION(level_d_threshold_lists_equal_the_grids)
@@ -705,7 +872,7 @@ START_SECTION(decider_rule_and_live_w)
   TEST_STRING_EQUAL(ms3SendDecisionName(Ms3SendDecision::BelowThreshold), "below_threshold")
   TEST_STRING_EQUAL(ms3SendDecisionName(Ms3SendDecision::MaxSentReached), "max_sent_reached")
   TEST_STRING_EQUAL(ms3SendDecisionName(Ms3SendDecision::WNotFinite), "w_not_finite")
-  // d = 0 (this push): W_live is W itself; otherwise logit W_live = logit W + d, W clipped to [1e-6, 1 - 1e-6].
+  // d = 0: W_live is W itself; otherwise logit W_live = logit W + d, W clipped to [1e-6, 1 - 1e-6].
   TEST_EQUAL(Ms3SendGate::liveW(0.3125, 0.0), 0.3125)
   TEST_REAL_SIMILAR(Ms3SendGate::liveW(0.5, std::log(3.0)), 0.75)
   TEST_REAL_SIMILAR(Ms3SendGate::liveW(0.0, std::log(2.0)), 2e-6 / (1.0 + 1e-6))

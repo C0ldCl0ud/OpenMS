@@ -1064,6 +1064,24 @@ FLASHIda::FLASHIda(char* arg) :
     publishExplorationState_();
   }
 
+  /// ADR-0082 d.9: one update of the send gate's live offset, its numbers round-trip (17 digits; W, a float32, 9), so the
+  /// CI's log check replays the sequence exactly.
+  static void logOffsetUpdate(const Ms3OffsetUpdate& u)
+  {
+    std::ostringstream s;
+    s << "[W-OFFSET] id=" << ScanCommandQueue::encode(u.scan_id) << " y=" << u.y << std::setprecision(9) << " w=" << u.w_static
+      << std::setprecision(17) << " q=" << u.q << " d=" << u.d << " n=" << u.n;
+    EventLine() << s.str();
+  }
+
+  /// ADR-0082 d.9: the outcome of an MS3 -- whether it has an identification row, i.e. >= 1 matched fragment.
+  static bool hasMs3Row(const std::vector<IdaLogger::IdRowDescriptor>& id_rows, const std::string& tracking_id)
+  {
+    return std::any_of(id_rows.begin(), id_rows.end(), [&tracking_id](const IdaLogger::IdRowDescriptor& r) {
+      return r.ms_level == 3 && r.tracking_id == tracking_id;
+    });
+  }
+
   void FLASHIda::writeMs3GateRecords_(const std::vector<Ms3GateRecord>& records)
   {
     for (const Ms3GateRecord& r : records)
@@ -2176,6 +2194,18 @@ FLASHIda::FLASHIda(char* arg) :
             id_rows.push_back({row.tracking_id, 3, 'E', row.ms2_context, row.identification_result, precursor_id, row.tic_coverage, row.flash_extender_score});
         }
 
+        // ADR-0082 d.9: a sent sweep's variants resolve at its group's completion, in arrival order, each with its own
+        // outcome (its identification row; the group's rows are all known here).
+        if (send_gate_)
+        {
+          send_gate_->onVariantArrived(parent_tracking_id);
+          if (expl_result.group.completed)
+            for (const Ms3OffsetUpdate& u : send_gate_->onSweepComplete(expl_result.group.group_id, [&id_rows](int id) {
+                   return hasMs3Row(id_rows, ScanCommandQueue::encode(id));
+                 }))
+              logOffsetUpdate(u);
+        }
+
         publishExplorationState_();
         return_code = static_cast<int>(expl_result.commands.size()) + governed_pushed;
       }
@@ -2320,6 +2350,11 @@ FLASHIda::FLASHIda(char* arg) :
           if (refine_round_complete)
             refine_pushed = refineRoundClose_(precursor_id, parent_ctx, child_ids, results_row);
         }
+
+        // ADR-0082 d.9: a gated MS3 the drain sent resolves here; its outcome feeds the live offset (a production or Q MS3
+        // was not sent through the gate and feeds nothing).
+        if (send_gate_)
+          if (const auto u = send_gate_->onOutcome(parent_tracking_id, hasMs3Row(id_rows, parent_id_str))) logOffsetUpdate(*u);
 
         std::string parent_id(parent_ctx.parent_scan_id);
 

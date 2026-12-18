@@ -233,6 +233,9 @@ namespace OpenMS
         /// empty ("") on every other (per-variant / non-exploration / no-winner) row. Logged as the trailing
         /// scan_results column so each variant row keeps its OWN metrics while the winner stays identifiable.
         std::string winner_tracking_id;
+        /// True on the feedResult that completed the group (every variant received), winner or not: its variants'
+        /// identification rows are known (ADR-0082 d.9, the send gate's live offset).
+        bool completed = false;
       } group;
 
       /// The scan's fragmentation parameters. stage0_* are the MS2 isolation stage (MS3 groups only).

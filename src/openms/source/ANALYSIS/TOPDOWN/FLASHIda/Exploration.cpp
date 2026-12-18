@@ -689,6 +689,7 @@ namespace OpenMS
     bool all_received = std::all_of(group.variants.begin(), group.variants.end(),
                                     [](const ExplorationVariant& x){ return x.received; });
     if (!all_received) return info;
+    info.group.completed = true;   // ADR-0082 d.9: a sent sweep's variants resolve here
 
     // MS3 FragmentCount: batch re-score with calibrated subsequence matching. An annotator metric (ADR-0074 d.3, d.6)
     // runs the same batch for the variants' identification -- it is a reading metric, the winner is its own

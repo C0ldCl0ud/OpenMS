@@ -1291,11 +1291,14 @@ namespace OpenMS
 
     const bool sent = rec.sent;
     const double w_live = rec.eval.w_live;
+    const double w_static = rec.eval.w_static;
     const int sweep = rec.plan.sweep_group_id;
     gate_records_.push_back(std::move(rec));
     if (sent)
     {
       cmd.witness_probability = w_live;   // scan_commands.tsv's witness_probability: the W_live that sent it
+      // d.9: its static W waits for its outcome (every sent variant of a sweep with its own, as in the replay).
+      send_gate_->onSent(cmd.scan_id, w_static, sweep);
       return true;
     }
     refuseMs3_(cmd.scan_id, sweep);

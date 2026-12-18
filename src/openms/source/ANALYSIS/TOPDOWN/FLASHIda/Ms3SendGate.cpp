@@ -124,9 +124,92 @@ namespace OpenMS
     return 1.0 / (1.0 + std::exp(-z));
   }
 
+  double Ms3SendGate::offsetStep(double& d, double& precision, double w_static, double y)
+  {
+    // offset_w8.py replay(): x = logit(W clipped), q at the CURRENT d, one Laplace step.
+    const double w = std::min(std::max(w_static, 1e-6), 1.0 - 1e-6);
+    const double x = std::log(w / (1.0 - w));
+    const double q = 1.0 / (1.0 + std::exp(-(x + d)));
+    precision += q * (1.0 - q);
+    d += (y - q) / precision;
+    return q;
+  }
+
+  void Ms3SendGate::onSent(int scan_id, double w_static, int sweep_group_id)
+  {
+    if (!cfg_.live_calibration || !std::isfinite(w_static)) return;   // d stays 0; a W not finite feeds nothing
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pending_.emplace(scan_id, PendingOutcome{w_static, sweep_group_id, 0}).second)
+    {
+      pending_order_.push_back(scan_id);
+      while (pending_order_.size() > kMaxPendingOutcomes)
+      {
+        pending_.erase(pending_order_.front());
+        pending_order_.pop_front();
+      }
+    }
+  }
+
+  void Ms3SendGate::onVariantArrived(int scan_id)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = pending_.find(scan_id);
+    if (it != pending_.end() && it->second.arrived == 0) it->second.arrived = ++arrival_seq_;
+  }
+
+  Ms3OffsetUpdate Ms3SendGate::feedLocked_(int scan_id, double w_static, bool y)
+  {
+    Ms3OffsetUpdate u;
+    u.scan_id = scan_id;
+    u.y = y ? 1 : 0;
+    u.w_static = w_static;
+    u.q = offsetStep(d_, precision_, w_static, static_cast<double>(u.y));
+    u.d = d_;
+    u.n = ++outcomes_;
+    return u;
+  }
+
+  std::optional<Ms3OffsetUpdate> Ms3SendGate::onOutcome(int scan_id, bool y)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = pending_.find(scan_id);
+    if (it == pending_.end()) return std::nullopt;   // not sent through the gate, or live_calibration off
+    const double w = it->second.w_static;
+    pending_.erase(it);   // its pending_order_ entry is skipped when it reaches the front
+    return feedLocked_(scan_id, w, y);
+  }
+
+  std::vector<Ms3OffsetUpdate> Ms3SendGate::onSweepComplete(int sweep_group_id, const std::function<bool(int)>& y_of)
+  {
+    std::vector<Ms3OffsetUpdate> out;
+    if (sweep_group_id <= 0) return out;
+    std::lock_guard<std::mutex> lock(mutex_);
+    // The group's sent variants: the arrived ones in arrival order (a variant that never arrived is lost, feeds nothing).
+    std::vector<std::pair<uint64_t, std::pair<int, double>>> arrived;   // (arrival sequence, (scan id, W))
+    for (auto it = pending_.begin(); it != pending_.end();)
+    {
+      if (it->second.sweep_group_id != sweep_group_id)
+      {
+        ++it;
+        continue;
+      }
+      if (it->second.arrived > 0) arrived.push_back({it->second.arrived, {it->first, it->second.w_static}});
+      it = pending_.erase(it);
+    }
+    std::sort(arrived.begin(), arrived.end());
+    for (const auto& a : arrived) out.push_back(feedLocked_(a.second.first, a.second.second, y_of(a.second.first)));
+    return out;
+  }
+
   double Ms3SendGate::offset() const
   {
     std::lock_guard<std::mutex> lock(mutex_);
     return d_;
+  }
+
+  size_t Ms3SendGate::pendingOutcomes() const
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pending_.size();
   }
 } // namespace OpenMS
