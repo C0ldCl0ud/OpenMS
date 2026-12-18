@@ -315,31 +315,47 @@ pushGovernedMs3_                                                            --> 
   the cap. `FLASHIda_Replan_test` forces the gap commit through `beforeMs3Replan_`
   (`FLASHIdaTestAccess::onBeforeMs3Replan`).
 
-### An MS3 is admitted by its predicted bond yield (ADR-0069)
+### An MS3 is sent by its live witness probability (ADR-0082)
 
-With `identification.characterization.yield_gate` present (and, for the quantification `Q` MS3,
-`quantification.ms3_yield_gate`), a target is admitted only at a charge whose predicted bond yield
-E = p × (L − 1) reaches `threshold` (default 1). Absent, every plan is exactly as before.
+With `identification.characterization.yield_gate: { "thresholds": [...], "live_calibration": true }`, every
+characterization MS3 is decided **when the drain takes it**, by W8's live witness probability against its unit's
+threshold list. Absent, nothing is registered and the drain is unchanged. The bond yield of ADR-0069 and package 17 of
+ADR-0079 are removed; every planner walks by intensity (`rankCandidates`), the `Q` MS3 and SPS windows are ungated.
 
-- **Where it lives.** `FLASHIda/YieldGateSettings.h` holds the config (threshold + six coefficients, core-5 defaults),
-  `FLASHIda/Ms3YieldModel.h` the pure model: `predictBondYield` (clip, logistic, × (L − 1); L ≤ 0 untested),
-  `yieldAdmits` (≥), `yieldInputsOf(ms_ctx, scores, ion)` for the planner and `yieldInputsOf(ms3)` for the row,
-  `ms3IonOf` (the one ion parser), `logYieldVerdict` (`[MS3-YIELD]`).
-- **The planner.** `Ms3PlanGate::yield` / `ms_ctx`; `yieldWalk` runs after `chargesOf` / `gatedRawCharges` and before
-  `CleavageRoom::admit`, in `add_target` and in the exhaustive and discriminating emit loops, so a refused target
-  takes no place and no slot. `dispatchFromModel` builds a snapshot-less gate for an ungoverned plan when the yield
-  gate is on (it then gains the isolatable and charge-floor tests in the walk). `dispatchQuant` walks
-  `labelledFragmentCharges` (SNR > 1, then yield).
-- **The ranking** (amended 2026-11-11). `YieldGateConfig::rank_by` is `Yield` by default. Mapped plans sort through
-  `rankCandidates` (intensity, then every verdict made, then a stable sort by the anchor's E, refused last), used
-  for each candidate list and for the final dispatch order; raw-mass plans evaluate every pool entry and call
-  `rankPoolByYield` (tested by E, then untested, then refused, stable); `dispatchQuant` collects the buyable
-  fragments and takes the first n by E. `Intensity` runs the code path the gate had. `yieldWalk` returns the
-  anchor's E and whether the test ran through two optional out-parameters.
+- **Where it lives.** `FLASHIda/YieldGateSettings.h` (`YieldGateConfig`: `thresholds`, `live_calibration`);
+  `FLASHIda/Ms3WitnessModel.h` (the W8 trees of `share/OpenMS/FLASHIDA/ms3_w_gate.json`, SHA-256 checked at load;
+  `w8ModelInputs`: log10 of the logged 64-bit value, then float32); `FLASHIda/Ms3WitnessGate.h` (`witnessPlanRaw`, the
+  30 plan inputs through `LogFormat.h`); `FLASHIda/Ms1Buffer.h` (the peak features); `FLASHIda/Ms3SendGate.h` (the gate:
+  `Ms3GatePlan`, `Ms3GateEvaluation`, `Ms3GateRecord`, `decide`, `liveW`, the live offset).
+- **At planning.** `dispatchFromModel`'s `registerGate` registers every characterization MS3 it builds with
+  `ScanCommandQueue::registerMs3Gate` (the side map `ms3_gate_plans_`, by scan id): the 30 raw inputs, `plan_ts`, the
+  MS1 count, the survey kind the send-time features will read (the parent survey's, else the last survey at t_plan),
+  the precursor mass, the unit, a sweep's group and variant. The queue assigns `plan_pos` per parent in registration
+  order. An ungoverned plan is pushed in one queue hold (`stampAndPushAll_`), so the drain sees a sweep whole.
+- **At the dequeue.** `dequeue_` calls `gateMs3_` for a registered MS3 head before `registerPending_` /
+  `commitMs3_`, under `queue_mutex_`. `Ms3SendGate::evaluate` takes the gate's leaf mutex (the only lock edge it adds,
+  `queue_mutex_` → gate) and computes the 8 peak features in `[t_send − 180 s, t_send]` (`EngineClock::nowMs()`), the 4
+  queue inputs, W, d and W_live. The unit is the ADR-0066 registry entry (`gate_sent`) or the precursor id
+  (`gate_sent_by_precursor_`); `decide` sends the i-th MS3 of a unit at W_live ≥ `thresholds[i]`, none past the list.
+  A sweep decides at its first variant; its later variants follow (`decided_by_sweep_head`) and count once. A refused
+  MS3 leaves with its whole unsent item (`refuseMs3_`): governed, into the expiry inbox (`undoMs3Items_` gives back
+  its slot and 2× stamp); ungoverned, into the refusal inbox (`undoRefusedMs3_`: `forgetTracking_`, the context cache,
+  `exploration_.dropGroup`). The drain then takes the next head. The decisions are handed out by
+  `takeMs3GateRecords` and written outside the lock (`writeMs3GateRecords_`: `ms3_gate.tsv`, `[MS3-W]` per refusal).
+  A sent MS3's `witness_probability` is the W_live that sent it.
+- **The live offset** (d.9). A sent MS3 waits in the gate with its static W (`onSent`, from `gateMs3_`). Its outcome
+  is processed on the analysis thread: a regular MS3 in `processScan`'s regular MS3 branch (`onOutcome`), a sweep's
+  variants when the group completes (`onVariantArrived`, `FeedResultInfo::GroupInfo::completed`, `onSweepComplete`, in
+  arrival order). y = 1 when the MS3 has an `identification.tsv` row. `offsetStep`: q = sigmoid(logit W + d) at the
+  **current** d (W clipped to [1e-6, 1 − 1e-6]), P ← P + q(1 − q), d ← d + (y − q)/P, from d = 0, P = 1/0.6². One
+  `[W-OFFSET]` line per step (round-trip numbers). `live_calibration: false` registers nothing; d stays 0. The pending
+  map is bounded (20,000); a lost MS3 never resolves.
+- **Scope** (`Config::validate`): no `multiplexed` precursor charges, single fragment charges, CID MS3 and MS3 exploration, not `exhaustive`
+  or `discriminating`; the removed keys are refused with a migration message.
 - **`characterization.order`.** `Ms3SendOrder::Random` permutes the vector `planNextScans` returned, in
   `dispatchFromModel`, with `sweepPermutation(n, kSweepSeed ^ ms_ctx->scan_id)`. The planner never sees it.
   `Ms3SendOrder::Interleaved` (ADR-0073) is made in the planner, because the groups need the proteoform model:
-  after `rankCandidates(targets)`, `planNextScans` calls `interleaveTargets_`, which builds each target's groups
+  after `rankCandidates(targets)` (strongest first), `planNextScans` calls `interleaveTargets_`, which builds each target's groups
   and hands them to the pure, static `ProteoformTracker::interleavedOrder(groups_of, served, counted)`. Each turn
   goes to the target whose least-served group has been served least; a tie goes to the higher-ranked target; a
   target in no group follows every grouped one. Groups: under `coverage` and `fragments` the two termini (first
@@ -352,12 +368,10 @@ E = p × (L − 1) reaches `threshold` (default 1). Absent, every plan is exactl
   under `fragment_charges: separate` a fragment's charges stay together and count once. `Config` refuses the value
   under `exhaustive` and `discriminating`, the latter for the whole run, including the ambiguity plans made after
   the round is decided.
-- **The row.** `writeScanCommandRow` recomputes `predicted_bond_yield` from the command under the gate of its role
-  (`Q` → quantification, any other MS3 → characterization); −1 otherwise. No map carries it: the planner's inputs are
-  what `buildMS3` copies into the command (`FLASHIda_Ms3YieldModel_test::row_inputs_equal_plan_inputs`).
-- ⚠️ **A discriminating round whose every record is yield-refused dispatches nothing and stays undecided**, as one the
-  cleavage cap fills: a refused record stays in the pool (ranked last under `rank_by: yield`) and is skipped in the
-  emit loop, so `dead_end` does not fire.
+- ⚠️ **The drain never takes `analysis_mutex_` for the gate** (ADR-0025): the buffer, d and the pending outcomes sit
+  behind the gate's own mutex, which takes no other lock.
+- ⚠️ **A plan-time input must go through `LogFormat.h`**, as the logger writes it (`FLASHIda_LogFormat_test`); the CI's
+  log check (`.github/scripts/check_w8_gate_log.py`) rebuilds them from the run's logs.
 
 ## `processScan` — five admission gates
 
@@ -427,8 +441,8 @@ winner (`initiateNextLevel` inside `applyVariant`) still runs under the lock.
   `Quantification::measure(..., 2, "ms3_quant")` (level 2: the extractor walks a one-spectrum experiment), and is never cached for annotation.
   **SPS** (ADR-0080): with `quantification.sps_windows` N > 1, `dispatchQuant(…, sps_windows)` scores
   `ProteoformTracker::labelledPeaks` (one `SpsPeak` per observed charge of every labelled fragment, MS2 intensity
-  descending, then ion type, index, charge) once, without event lines: `snr` (window SNR ≤ 1), `yield` (gate refused),
-  else a candidate. The anchor walk is ADR-0064/0069's, except that it skips a peak in `used` (key: ion type, index,
+  descending, then ion type, index, charge) once, without event lines: `snr` (window SNR ≤ 1), else a candidate
+  (ADR-0082: no yield test). The anchor walk is ADR-0064's, except that it skips a peak in `used` (key: ion type, index,
   |z|) as if it had failed. A bought anchor's MS3 takes windows 2..N from the candidates in pool order whose window
   ([mz − w/2, mz + w/2], w = max(iso width, 2)) misses every window chosen so far (else `overlap`, still open to a later
   MS3), as `NotchCandidate`s through `buildMS3`'s `stage1_notches` (stage-1 notches never divide `max_it`, ADR-0072).
@@ -1166,7 +1180,7 @@ Traps worth internalizing before touching config code:
 ## Logging (`FLASHIda/IdaLogger.cpp`)
 
 Seven append-only streams under **one folder**, `runtime.log_dir`, joined with the fixed basenames
-below (ADR-0079 added `ms3_gate.tsv`, ADR-0080 `quant_ms3.tsv`). All seven open together or none do — an empty `log_dir` opens nothing, which is how a fixture
+below (ADR-0079 added `ms3_gate.tsv`, ADR-0082 rewrote it; ADR-0080 added `quant_ms3.tsv`). All seven open together or none do — an empty `log_dir` opens nothing, which is how a fixture
 with no `runtime` section (or `"runtime": {}`) logs nothing. `IdaLogger` never creates the
 directory: the host does, and a missing one leaves every stream silently closed. Note the authored
 `method.json` layer gives `""` the *opposite* meaning (`.` = the working directory) — ADR-0015.
@@ -1176,12 +1190,12 @@ the caller's responsibility.
 | Stream | Cols | Role |
 |---|---|---|
 | `ida.log` | — | free-text MS1 summary (not a TSV) — the record of acquisition *decisions*, and the only stream keyed on the **instrument** scan number. It **no longer has a reader outside FLASHIda** (ADR-0046); `PrecursorSelection`'s `target_log_files` loader is the one that remains |
-| `scan_commands.tsv` | 39 | one row per **dequeued** command, so a re-planned-away command has none; the wide MS3-fragment stream (32→34 ADR-0026 `first_mass`/`last_mass`, between `faims_enabled` and the trailing `enqueue_ts`; →36 ADR-0060 `decision_survey_id`/`isolation_purity` in the same gap — the survey whose ranking last chose the window and the purity read there, both empty on follow-ups, MS3 and MS1 rows; a bought `R` carries its `Q`'s survey and an empty purity unless a newer survey adjusted it; →37 ADR-0069 `predicted_bond_yield` in the same gap, the predicted bond yield an MS3's yield gate admitted it at, −1 on every row no yield gate tested; →38 ADR-0072 `max_it` in the same gap, the injection time the command was sent with, `0.0000` when its scan config sets none; →39 ADR-0076 `witness_probability` after `predicted_bond_yield`, the W an MS3's `model: w` yield gate last decided it at, carried on the command, −1 on every row no W gate scored). **The stream FLASHDeconv reads** (`-FD:scan_commands`, ADR-0046) — see *Offline coupling* below |
+| `scan_commands.tsv` | 46 | one row per **dequeued** command, so a re-planned-away command has none; the wide MS3-fragment stream (32→34 ADR-0026 `first_mass`/`last_mass`, between `faims_enabled` and the trailing `enqueue_ts`; →36 ADR-0060 `decision_survey_id`/`isolation_purity` in the same gap — the survey whose ranking last chose the window and the purity read there, both empty on follow-ups, MS3 and MS1 rows; a bought `R` carries its `Q`'s survey and an empty purity unless a newer survey adjusted it; →37 ADR-0069 `predicted_bond_yield` in the same gap, the predicted bond yield an MS3's yield gate admitted it at, −1 on every row no yield gate tested; →38 ADR-0072 `max_it` in the same gap, the injection time the command was sent with, `0.0000` when its scan config sets none; →39 ADR-0076 `witness_probability` after `predicted_bond_yield`, the W an MS3's `model: w` yield gate last decided it at, carried on the command, −1 on every row no W gate scored; ADR-0082 removed `predicted_bond_yield` again (47 → 46, the columns since ADR-0076 in `LOG_COLUMN_ORDER_REFERENCE.md`) and made `witness_probability` the W_live that sent the MS3). **The stream FLASHDeconv reads** (`-FD:scan_commands`, ADR-0046) — see *Offline coupling* below |
 | `scan_results.tsv` | 56 | pure acquisition-**event** log per `processScan` (34→29 identification payload moved out, →28 per-charge deconv restructure, →29 `deconv_qscores`; →32 the identification-YIELD block `tag_count`/`fragment_count`/`tic_coverage` after column 12; →36 ADR-0038's quant block `quant_channels`/`quant_condition_means`/`quant_fold_change`/`quant_verdict`, **appended** after `dequeue_ts` because every `r.colIndex` pinned in `FLASHIda_LoggingFields_test` is ≤ 21 and appending is the only placement that invalidates none of them; →41 ADR-0040's `consensus_*` block, renamed `group_*` by ADR-0056 (→53 with `quant_p_value`, `group_p_value`, `group_channels`; no vote — one test on the group's share-normalised aggregate); →50 ADR-0047's kinetic block `fit_p0`/`fit_ce_max_s`/`fit_width`/`k2`/`modeled_ce`/`modeled_b`/`fit_points`/`fit_rss`/`energy_source`, written on the row that completes a `kinetic_model` group and sentinel-valued everywhere else, `energy_source` alone also `measured`/`none` on every other metric's completing row. Column 12 is **`precursor_share`** (ADR-0048, renamed from `remaining_ratio` because the quantity changed): the anchor window's share of the scan's raw signal on EVERY MS2/MS3 row — pre-scan, follow-up, regular — read in the window the command isolated last, −1 on MS1 rows; →56 ADR-0061 push 4b's `search`/`search_wait_ms`/`search_ms`, the search pool's verdict and timing, the two timings masked in the goldens) |
 | `identification.tsv` | 52 | per-scan MS2/MS3 identification leaf (32→34: `tag_count` beside `flash_extender_score`, `fragment_qscores` inside the aligned fragment-mass table; →41 ADR-0049's Refine block `annotation_score`/`total_shift`/`second_total_shift`/`second_score`/`cut`/`n_levels`/`precursor_mass_difference`, **appended**, valued on the regular AND the exploration self-identification MS2 rows under `refine` and sentinel-valued everywhere else — `-1`, empty, empty, `-1`, `-1`, `-1`, empty. A real score of −1 is told from the sentinel by a non-empty `total_shift`; `flash_extender_score` and `tag_count` stay −1 under `refine`; →46 ADR-0061 push 4b's `protein`/`raw_score`/`identification_score`/`closed_out`/`inferred_precursor_mass` after that block on every row, only `protein` valued until push 4c; →47 ADR-0064's `quant_ms3`; →49 ADR-0074's `bond_coverage`/`explained_signal`, appended last, `-1.0000` where the row has no annotated PrSM; 2026-11-12 `identification_score` and `flash_extender_score` swap places, the Identification score next to `proteoform` (col 8) and the extension score after `raw_score` (col 44); →52 ADR-0075's `chance_p`/`chance_e`/`confirmation_p`, appended last, written from their log10 in scientific notation, `-1` where the row carries none — see *The chance-match p-value* below) |
 | `pooled_identification.tsv` | 20 | per-precursor cumulative proteoform trajectory (→20 ADR-0061 push 4b's `protein`, the accession the model's winner chose) |
-| `ms3_gate.tsv` | 103 | ADR-0079: one row per candidate target × CE variant of every `model: w` plan, sent or not (`IdaLogger::writeMs3GateRows`, from `FLASHIda::witnessAfterPlan_`): identity and plan time, evaluation time, threshold, model sha8, `applied` (0 in shadow mode), planner rank, rank by W, target W, W, decision and reason, the failed input, the cap's room; the candidate's command cells as `scan_commands.tsv` would print them; the 38 inputs (`in_*`, float32 to 9 digits); the 8 peak features in 64 bits; the buffer selection; the last MS1; the uncovered and covered bonds. Header only without a W gate. Ids relabeled and the clock cells, the time features and W masked in the goldens |
-| `quant_ms3.tsv` | 14 | ADR-0080: one row per SPS pool peak of every quantification dispatch that bought a `'Q'` MS3 (`IdaLogger::writeQuantMs3Rows`, from `FLASHIda.cpp` after the push): `parent_tracking_id`, `precursor_id`, `tracking_id` (empty when not isolated), `window` (1 = anchor, 0 = none), ion, charge, `mz`, `width`, `ms2_intensity`, `window_snr`, `cys_positions`, `predicted_bond_yield` (−1 ungated), `status` (`anchor | window | overlap | snr | yield | no_room`). Header only in every other run |
+| `ms3_gate.tsv` | 95 | ADR-0082: one row per send-gate decision at a dequeue, every variant of a sweep, sent or refused (`IdaLogger::writeMs3GateRow`, from `FLASHIda::writeMs3GateRecords_`): the planned tracking id, parent, precursor id, unit kind and unit, sweep group and variant, `plan_ts`, `send_ts`, `eval_us`, `sent_before`, the threshold applied, the list length, `w_static`, `d`, `w_live`, the decision (`sent | below_threshold | max_sent_reached | w_not_finite | decided_by_sweep_head`), `missing_inputs`, the model sha8; the 42 inputs (`in_*`, float32 to 9 digits); the survey and kind the peak features read, the buffer selection, the MS1 counters, the last MS1 at planning; the command cells as `scan_commands.tsv` prints them. Header only without a send gate. Ids relabeled and the clock cells, the send-time features, W and d masked in the goldens |
+| `quant_ms3.tsv` | 13 | ADR-0080: one row per SPS pool peak of every quantification dispatch that bought a `'Q'` MS3 (`IdaLogger::writeQuantMs3Rows`, from `FLASHIda.cpp` after the push): `parent_tracking_id`, `precursor_id`, `tracking_id` (empty when not isolated), `window` (1 = anchor, 0 = none), ion, charge, `mz`, `width`, `ms2_intensity`, `window_snr`, `cys_positions`, `status` (`anchor | window | overlap | snr | no_room`). Header only in every other run |
 
 - **An MS3 row's `ms2_fragments` / `ms2_fragment_masses` are in the Proteoform frame** (`CONTEXT.md`): the
   equivalent ion is labelled and weighed over the proteoform's own residues, `[region_start, region_end)`,
@@ -1523,7 +1537,7 @@ envelope, `ms2_by_charge` held one entry per fragment per scan and `identificati
 was inert in **both** on-values while the spectra resolved ~38% of fragments at two or more charges.
 `planNextScans` derives `separate` and `multiplexed` from **one** `selectNotches` call, so the two modes
 acquire the same set and differ only in scan count. That call takes `min_fragment_charge` as its floor,
-so no charge below it is a notch or a `separate` scan of an ungoverned plan (a governed or yield-gated
+so no charge below it is a notch or a `separate` scan of an ungoverned plan (a governed
 plan floors its candidates earlier, in `gateAdmitsCharge`).
 
 Two things notches deliberately do **not** carry: per-notch **scores** (the slots hold geometry only,

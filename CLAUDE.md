@@ -86,23 +86,22 @@ departure from the plan goes back to the owner. Ambiguous cases count as source 
   governed MS3 is pushed only by `pushGovernedMs3_` through `replaceMs3Plan`; never `stampAndPush_` a
   governed command. `dequeue_` commits it under `queue_mutex_`; what a withdrawn, reconciled or expired
   item took is given back by `undoMs3Items_`, outside the queue lock. Off, the registry stays empty.
-- **A `yield_gate` block admits an MS3 only at a predicted bond yield ≥ its threshold** (ADR-0069), tested last
-  among a charge's tests and before the target takes a place or a slot. Under `rank_by: yield` (the default) every
-  planner ranks its candidates by that yield (`rankCandidates`, `rankPoolByYield`, `dispatchQuant`'s buyable list),
-  untested targets after tested ones; `intensity` is the strongest-first walk. `characterization.order: random`
-  permutes only the returned plan, in `dispatchFromModel`; `interleaved` (ADR-0073) reorders it inside
-  `planNextScans`, after the ranking, into turns between the two termini or the ambiguous modifications, and is
-  refused at load under `exhaustive` and `discriminating`. Neither changes which MS3 the plan holds. The row's
-  `predicted_bond_yield` is
-  recomputed from the command (`Ms3YieldModel.h`), never stashed: keep the planner's inputs the ones `buildMS3`
-  copies, or the drift test fails.
-- **`yield_gate.model: w` ranks a plan by W, once** (ADR-0079, package 17; `Ms3WitnessModel.h` evaluates the shipped
-  trees and checks their SHA-256, `Ms3WitnessGate.h` builds a candidate's inputs, `Ms1Buffer.h` the peak features).
-  Under w, `add_target` only collects the objective's pool; after the walk `planNextScans` scores every candidate
-  (`WitnessGate::scoreTarget`, commands from the `compose` callback `dispatchFromModel` sets with `composeMS3`), ranks
-  and decides as the package's `rank_plan.choose`. A value the gate reads must go through `LogFormat.h`, as the logger
-  writes it (`FLASHIda_LogFormat_test`). `FLASHIda::writeRows_` fills the MS1 buffer and the last MS1;
-  `witnessAfterPlan_` writes `ms3_gate.tsv`. No re-score exists any more.
+- **Planners walk by intensity**; `characterization.order: random` permutes only the returned plan, in
+  `dispatchFromModel`; `interleaved` (ADR-0073) reorders it inside `planNextScans` into turns between the two termini
+  or the ambiguous modifications, and is refused at load under `exhaustive` and `discriminating`. Neither changes
+  which MS3 the plan holds.
+- **A `yield_gate` block decides an MS3 when the drain sends it** (ADR-0082; the bond yield of ADR-0069 and package 17
+  of ADR-0079 are gone). At planning `dispatchFromModel` registers every characterization MS3 with the queue's side map
+  (`registerMs3Gate`: the 30 plan inputs from `witnessPlanRaw` through `LogFormat.h`, the survey kind, plan time, unit,
+  sweep group); `dequeue_` calls `gateMs3_` for a registered MS3 head, under `queue_mutex_`: `Ms3SendGate::evaluate`
+  (its own leaf mutex: the MS1 buffer, the last MS1, the MS1 counter, d, the pending outcomes) computes the 12 send-time
+  inputs, W (`Ms3WitnessModel.h`, SHA-256 checked) and W_live, `decide` applies the unit's threshold list. A refused
+  MS3 is removed like an expired one (governed: the expiry inbox, `undoMs3Items_`; ungoverned: `takeMs3Refused`,
+  `undoRefusedMs3_`) and the drain takes the next head; records are written outside the lock (`writeMs3GateRecords_`).
+  A sent MS3 waits in the gate with its static W (`onSent`); its outcome feeds d on the analysis thread (`onOutcome` in
+  the regular MS3 branch, `onSweepComplete` at a sweep's completion, in arrival order), q at the current d. A value the
+  gate reads must go through `LogFormat.h`, as the logger writes it (`FLASHIda_LogFormat_test`); `FLASHIda::writeRows_`
+  feeds the MS1 buffer and the last MS1. Never take `analysis_mutex_` for the gate.
 - **An MS2's MS3s are pushed by a search worker's apply**, not by `processScan` (ADR-0062): the
   "MS3 targeting" and "exploration MS2 return" push sites live in `finishRegularMS2_` and
   `finishVariantMS2_`. The pool exists only with an `identification` section, and `~FLASHIda` stops
@@ -231,9 +230,9 @@ private `monitor_deconv_` (ADR-0042). **Do not merge the monitor engine into `de
 ## Logging (`FLASHIda/IdaLogger.cpp`)
 
 Seven streams in `runtime.log_dir` (empty = nothing opens; the host creates the directory):
-`ida.log` (free text, decision record), `scan_commands.tsv` (47 columns, one row per dequeued
+`ida.log` (free text, decision record), `scan_commands.tsv` (46 columns, one row per dequeued
 command; what FLASHDeconv reads), `scan_results.tsv` (56), `identification.tsv` (52),
-`pooled_identification.tsv` (20), `ms3_gate.tsv` (103, ADR-0079) and `quant_ms3.tsv` (14, ADR-0080).
+`pooled_identification.tsv` (20), `ms3_gate.tsv` (95, ADR-0082) and `quant_ms3.tsv` (13, ADR-0080).
 `IdaLogger` serialises each stream itself.
 
 - **Every value written must set its own precision**: the ostream is sticky. `Mass=` and `AllMass=`
