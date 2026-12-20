@@ -136,11 +136,19 @@ jobs:
           # Do not let Qt or vcpkg build directories mask missing dependencies.
           $env:PATH = "$stage/bin;$env:SystemRoot/System32;$env:SystemRoot"
           foreach ($tool in @('FLASHDeconv','FLASHQuantConsensus','FileConverter','FileFilter','PeakPickerHiRes','IonMobilityBinning','FuzzyDiff','FLASHTnT','FLASHAnnotator','DecoyDatabase')) {
-            $log = "$stage/$tool-help.txt"
-            & "$stage/bin/$tool.exe" -help 2>&1 | Out-File $log
-            if ($LASTEXITCODE -ne 0) { throw "$tool failed staged runtime smoke test: $LASTEXITCODE" }
+            $log = "$stage/$tool-smoke.txt"
+            $ini = "$stage/$tool-smoke.ini"
+            # TOPP's modern help flag is --help, not -help. Generate a real
+            # parameter file instead, as in FLASHApp's installed runtime checks.
+            & "$stage/bin/$tool.exe" -write_ini "$ini" 2>&1 | Out-File $log
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -or -not (Test-Path $ini -PathType Leaf) -or (Get-Item $ini).Length -eq 0) {
+              Get-Content $log -ErrorAction SilentlyContinue
+              throw "$tool failed staged runtime smoke test (exit $code or missing/empty INI)"
+            }
+            Write-Host "${tool}: parameter generation passed"
           }
-          if (-not (Select-String -Quiet -Path "$stage/FLASHQuantConsensus-help.txt" -Pattern 'out_membership')) {
+          if (-not (Select-String -Quiet -Path "$stage/FLASHQuantConsensus-smoke.ini" -Pattern 'name="out_membership"')) {
             throw 'FLASHQuantConsensus membership export not present'
           }
           Get-ChildItem "$stage/bin","$stage/share" -File -Recurse | ForEach-Object {
@@ -170,5 +178,6 @@ jobs:
             build/runtime/CMakeFiles/CMakeConfigureLog.yaml
             build/runtime/Testing/Temporary/
             build/runtime/vcpkg-manifest-install.log
-            runtime-artifact/*-help.txt
+            runtime-artifact/*-smoke.txt
+            runtime-artifact/*-smoke.ini
           if-no-files-found: ignore
