@@ -1,303 +1,163 @@
-# This does the whole cmake build of OpenMS on github's runners. It is intended to replace our current Jenkins based jobs.
-# For Nightly and Release branches it builds the packages and submits them to our archive. 
-# NB: The actual upload is currently commented out so that this can get merged to develop. It will be re-added presently.
 name: build-dlls
 
-# Controls when the action will run. Triggers the workflow on push or pull request
-# events or manually via workflow_dispatch
+# Fork-only runtime build. Keep scientific contribution branches unchanged.
 on:
   push:
     branches:
-      - FIdevelop
-      - flashida-v9-bridge
-      - august_pre
-      - processscan-cleanup
+      - build/phase-containers-windows
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+permissions:
+  contents: read
+
 jobs:
-  build-and-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-2022
-            # cl.exe is currently the only supported. Needs a VS shell to be set up (especially if used without VS CMake Generator)
-            # clang.exe is also installed but untested (might crash with our VS specific compiler definitions)
-            # clang-cl.exe might be used instead.
-            compiler: cl.exe
-            compiler_ver: default
-
-
-    runs-on: ${{ matrix.os }}
-    env: 
-      TERM: xterm-256color
-
+  windows-runtime:
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      OPENMS_DISABLE_UPDATE_CHECK: "1"
+      QT_QPA_PLATFORM: offscreen
     steps:
-    - uses: actions/checkout@v4
-      with:
-        path: OpenMS
-
-    - id: extract_branch
-      name: Extract branch/PR infos
-      shell: bash
-      run: echo "RUN_NAME=${{ github.event.pull_request && github.event.number || github.ref_name }}" >> $GITHUB_OUTPUT
-
-    - name: Get number of CPU cores
-      uses: SimenB/github-actions-cpu-cores@v2
-      id: cpu-cores
-
-    - id: set-vars
-      name: Set extra variables
-      run: |
-        DO_PACKAGE=$( [[ ( "${{ inputs.package }}" || "${{ steps.extract_branch.outputs.RUN_NAME }}" == "nightly" || "${{ steps.extract_branch.outputs.RUN_NAME }}" =~ release/* ) && "${{ matrix.compiler }}" != "clang++" ]] && echo true || echo false)
-        echo $DO_PACKAGE
-        if [[ "${{ matrix.os }}" == ubuntu-* ]]; then
-          echo "tp_folder=Linux" >> $GITHUB_OUTPUT
-          echo "xvfb=xvfb-run -a" >> $GITHUB_OUTPUT
-          echo "static_boost=OFF" >> $GITHUB_OUTPUT
-          # always run doxygen on Ubuntu (because its fast), to detect Doxygen errors
-          echo "enable_docs=ON" >> $GITHUB_OUTPUT  
-          if [ "$DO_PACKAGE" = true ]; then
-            echo "pkg_type=deb" >> $GITHUB_OUTPUT
-          else
-            echo "pkg_type=none" >> $GITHUB_OUTPUT
-          fi
-          echo "cxx_compiler=${{ matrix.compiler }}-${{ matrix.compiler_ver }}" >> $GITHUB_OUTPUT
-        fi
-        
-        if [[ "${{ matrix.os }}" == windows-* ]]; then
-          echo "tp_folder=Windows" >> $GITHUB_OUTPUT
-          echo "contrib_os=windows" >> $GITHUB_OUTPUT
-          echo "contrib_os_ver=" >> $GITHUB_OUTPUT
-          echo "contrib_compiler=msvc-14.2/" >> $GITHUB_OUTPUT
-          echo "xvfb=" >> $GITHUB_OUTPUT
-          echo "static_boost=ON" >> $GITHUB_OUTPUT
-          if [ "$DO_PACKAGE" = true ]; then
-            echo "pkg_type=nsis" >> $GITHUB_OUTPUT
-            echo "enable_docs=ON" >> $GITHUB_OUTPUT
-          else
-            echo "pkg_type=none" >> $GITHUB_OUTPUT           
-            echo "enable_docs=OFF" >> $GITHUB_OUTPUT
-          fi
-          echo "cxx_compiler=${{ matrix.compiler }}" >> $GITHUB_OUTPUT
-        fi
-
-        if [[ "${{ matrix.os }}" == macos-* ]]; then
-          echo "tp_folder=MacOS" >> $GITHUB_OUTPUT
-          echo "contrib_os=macOS" >> $GITHUB_OUTPUT
-          echo "contrib_os_ver=10.15.5/" >> $GITHUB_OUTPUT
-          echo "contrib_compiler=appleclang-11.0.0/" >> $GITHUB_OUTPUT
-          echo "xvfb=" >> $GITHUB_OUTPUT
-          echo "static_boost=OFF" >> $GITHUB_OUTPUT
-          if [ "$DO_PACKAGE" = true ]; then
-            echo "pkg_type=pkg" >> $GITHUB_OUTPUT
-            echo "enable_docs=ON" >> $GITHUB_OUTPUT
-          else
-            echo "pkg_type=none" >> $GITHUB_OUTPUT
-            echo "enable_docs=OFF" >> $GITHUB_OUTPUT
-
-          fi
-          if [[ "${{ matrix.compiler }}" == "xcode" ]]; then
-            sudo xcode-select -s '/Applications/Xcode_${{ matrix.compiler_ver }}.app/Contents/Developer'
-            echo "cxx_compiler=clang++" >> $GITHUB_OUTPUT
-          elif [[ "${{ matrix.compiler }}" == "clang++" ]]; then
-            echo "cxx_compiler=$(brew --prefix llvm@${{ matrix.compiler_ver }})/bin/clang++" >> $GITHUB_OUTPUT
-          else
-            echo "Unsupported compiler"
-            exit 1
-          fi
-        fi
-      shell: bash
-
-    - name: Emulate a Visual Studio shell (Windows)
-      if: startsWith(matrix.os, 'windows')
-      uses: egor-tensin/vs-shell@v2
-      with:
-        # NOTE: x64 is hardcoded. No support for 32bit
-        arch: x64
-
-    - name: Install Qt (Windows)
-      if: startsWith(matrix.os, 'windows')
-      uses: jurplel/install-qt-action@v4
-      with:
-        version: '6.8.3'
-        arch: 'win64_msvc2022_64'
-        cache: 'false'
-        archives: 'qtsvg qtimageformats qtbase'
-
-    - name: Setup build tools (and system contrib on Linux and Mac)
-      id: tools-prefix
-      shell: bash
-      env: 
-        # We need to add this, otherwise brew "helpfully" updates all of the GitHub preinstalled packages, which can cause issues
-        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
-      run: |
-        if [[ "${{ matrix.os }}" == ubuntu-* ]]; then
-          sudo add-apt-repository universe
-          sudo apt update   
-          sudo apt-get -qq install -y build-essential cmake autoconf patch libtool git automake ninja-build xvfb ccache
-          sudo apt-get -qq install -y qtbase5-dev libqt5svg5-dev libqt5opengl5-dev
-          sudo apt-get -qq install -y libeigen3-dev libboost-random-dev libboost-regex-dev libboost-iostreams-dev \
-           libboost-date-time-dev libboost-math-dev libxerces-c-dev zlib1g-dev libsvm-dev libbz2-dev coinor-libcoinmp-dev libhdf5-dev
-
-          echo "cmake_prefix=" >> $GITHUB_OUTPUT
-          ## always run doxygen on Ubuntu to detect Doxygen errors
-          sudo apt-get -qq install -y doxygen ghostscript graphviz
-          echo "Testing doxygen"
-          doxygen --version
-        fi
-        
-        if [[ "${{ matrix.os }}" == windows-* ]]; then
-          # Qt6 is found automatically via Qt6_DIR env var set by install-qt-action
-          echo "cmake_prefix=" >> $GITHUB_OUTPUT
-          choco install 7zip ccache ninja cmake -y --no-progress
-          ## GH CLI "SHOULD BE" installed. Sometimes I had to manually install nonetheless. Super weird.
-          # https://github.com/actions/runner-images/blob/main/images/win/scripts/Installers/Install-GitHub-CLI.ps1
-          echo "C:\Program Files (x86)\GitHub CLI" >> $GITHUB_PATH
-          # Install eigen from choco
-          choco install eigen -y --no-progress
-          echo "eigen_choco=C:\ProgramData\chocolatey\lib\eigen\share\cmake" >> $GITHUB_OUTPUT
-
-          if [[ "${{ steps.set-vars.outputs.pkg_type }}" != "none" ]]; then
-            choco install doxygen.portable ghostscript graphviz -y --no-progress
-            # uses a custom NSIS, which provides 8-k string support and has UltraModernUI integrated already
-            curl --no-progress-meter -L -o NSIS.tar.gz https://github.com/OpenMS/NSIS/raw/main/NSIS.tar.gz
-            ## overwrite existing NSIS (which has only 1k-string support)
-            7z x -so NSIS.tar.gz | 7z x -si -ttar -aoa -o"C:/Program Files (x86)/NSIS/"
-          fi
-        fi
-
-        if [[ "${{ matrix.os }}" == macos-* ]];      then
-          ## Needed for Qt. Install before to overwrite the default softlinks on the GH runners
-          brew install python3 --force --overwrite
-          brew install --quiet ccache autoconf automake libtool ninja && brew link --overwrite ccache
-          brew install libsvm xerces-c boost eigen sqlite coinutils cbc cgl clp qt@5
-          echo "cmake_prefix=$(brew --prefix qt@5)/lib/cmake;$(brew --prefix qt@5)" >> $GITHUB_OUTPUT
-          echo "Qt5_DIR=$(brew --prefix qt@5)/lib/cmake/Qt5" >> $GITHUB_ENV
-          if [[ "${{ steps.set-vars.outputs.pkg_type }}" != "none" ]]; then
-            brew install --quiet doxygen ghostscript graphviz
-          fi
-        fi
-
-    - name: Cache contrib (Windows)
-      if: startsWith(matrix.os, 'windows')
-      id: cache-contrib
-      uses: actions/cache@v4
-      with:
-        path: ${{ github.workspace }}/OpenMS/contrib
-        key: ${{ runner.os }}-contrib3
-    
-    - name: Download contrib build from archive (Windows)
-      if: startsWith(matrix.os, 'windows') && steps.cache-contrib.outputs.cache-hit != 'true'
-      shell: bash
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-          cd OpenMS/contrib
-          # Download the file using the URL fetched from GitHub
-          gh release download -R OpenMS/contrib --pattern 'contrib_build-Windows.tar.gz'
-          # Extract the archive
-          7z x -so contrib_build-Windows.tar.gz | 7z x -si -ttar
-          rm contrib_build-Windows.tar.gz
-          ls -la
-
-    - name: Setup ccache cache
-      uses: actions/cache@v4
-      with:
-        path: .ccache
-        key: ${{ runner.os }}-${{ runner.arch }}-ccache-${{ steps.extract_branch.outputs.RUN_NAME }}-${{ github.run_number }}
-        # Restoring: From current branch/PR, otherwise from nightly, otherwise from any branch.
-        restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-ccache-${{ steps.extract_branch.outputs.RUN_NAME }}
-          ${{ runner.os }}-${{ runner.arch }}-ccache-nightly
-          ${{ runner.os }}-${{ runner.arch }}-ccache-
-
-    - name: Add THIRDPARTY
-      shell: bash
-      run: |
-          # initialize THIRDPARTY
-          cd OpenMS
-          git submodule update --init THIRDPARTY
-          cd ..
-          # add third-party binaries to PATH
-          # use flat THIRDPARTY structure
-          mkdir -p _thirdparty
-          cp -R OpenMS/THIRDPARTY/${{ steps.set-vars.outputs.tp_folder }}/x86_64/* _thirdparty/
-          cp -R OpenMS/THIRDPARTY/All/* _thirdparty/
-          # add third-party binaries to PATH
-          for thirdpartytool in '${{ github.workspace }}/_thirdparty'/*
-          do
-            if [[ "${{ matrix.os }}" == windows-* ]]; then
-              # substitute slashes
-              echo ${thirdpartytool//\//\\} >> $GITHUB_PATH
-            else
-              echo $thirdpartytool >> $GITHUB_PATH
-            fi
-          done
-
-    - name: Build
-      shell: bash
-      run: |
-          # do not fail immediately
-          set +e
-          mkdir $GITHUB_WORKSPACE/OpenMS/bld/
-          ${{ steps.set-vars.outputs.xvfb }} ctest --output-on-failure -V -S ../OpenMS/OpenMS/tools/ci/cibuild.cmake
-          retVal=$?
-          if [ $retVal -ne 0 ]; then
-              echo -e "\033[0;31m Errors in build:"
-              # TODO upload logs as artifact?
-              find $GITHUB_WORKSPACE/OpenMS/bld/ -name "LastBuild*" -type f -exec cat {} \;
-              # remove for next steps
-              find $GITHUB_WORKSPACE/OpenMS/bld/ -name "LastBuild*" -type f -exec rm {} \;
-          fi
-          exit $retVal
-      env:
-          # TODO allow actual choice of compiler instead of using default.
-          #  Problem: not all compilers are always in the PATH.
-          CMAKE_CXX_COMPILER: ${{ steps.set-vars.outputs.cxx_compiler }}
-          CMAKE_PREFIX_PATH: ${{ steps.tools-prefix.outputs.cmake_prefix }}
-          OPENMS_CONTRIB_LIBS: "${{ github.workspace }}/OpenMS/contrib"
-          CI_PROVIDER: "GitHub-Actions"
-          CMAKE_GENERATOR: "Ninja"
-          SOURCE_DIRECTORY: "${{ github.workspace }}/OpenMS"
-          ENABLE_STYLE_TESTING: "OFF"
-          ENABLE_TOPP_TESTING: "OFF"
-          ENABLE_CLASS_TESTING: "OFF"
-          ENABLE_DOCS: "OFF"
-          ENABLE_ONNX: "OFF"
-          ENABLE_GCC_WERROR: "OFF" # TODO think about that
-          SEARCH_ENGINES_DIRECTORY: ${{ github.workspace }}/_thirdparty
-          WITH_GUI: "OFF"
-          ADDRESS_SANITIZER: "Off"
-          BUILD_TYPE: "Release"
-          OPENMP: "ON"
-          BOOST_USE_STATIC: "ON"
-          BUILD_NAME: "${{ steps.extract_branch.outputs.RUN_NAME }}-${{ steps.set-vars.outputs.tp_folder }}-${{ runner.arch }}-${{ matrix.compiler }}-${{ matrix.compiler_ver }}-class-topp-${{ github.run_number }}"
-          #  BUILD_FLAGS: "-p:CL_MPCount=2" # For VS Generator and MSBuild
-          BUILD_FLAGS: "-j${{ steps.cpu-cores.outputs.count }}" # Ninja will otherwise use all cores (doesn't go well in GHA).
-          CMAKE_CCACHE_EXE: "ccache"
-          CCACHE_BASEDIR: ${{ github.workspace }}
-          CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_COMPRESS: true
-          CCACHE_COMPRESSLEVEL: 12
-          CCACHE_MAXSIZE: 400M
-          # TODO evaluate those options (we had them only on Linux before)
-          CCACHE_SLOPPINESS: time_macros,include_file_ctime,include_file_mtime
-          CCACHE_COMPILERCHECK: content
-          WITH_THERMORAWFILEPARSER_TEST: "OFF"
-          Eigen3_DIR: "${{ steps.tools-prefix.outputs.eigen_choco }}" # Eigen is installed on windows using choco
-
-    - name: Zip and upload selected bin artifacts
-      shell: bash
-      run: |
-        short_sha=$(echo "${{ github.sha }}" | cut -c1-7)
-        cd $GITHUB_WORKSPACE/OpenMS/bld/bin
-        7z a build_files_${short_sha}.zip OpenMS.dll OpenSwathAlgo.dll FLASHDeconv.exe Qt6Core.dll Qt6Network.dll
-    
-    - name: Upload selected bin artifacts as artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: selected-bin-artifacts
-        path: |
-          ${{ github.workspace }}/OpenMS/bld/bin/build_files_*.zip
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Configure Visual Studio x64 environment
+        uses: egor-tensin/vs-shell@v2
+        with:
+          arch: x64
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Initialize pinned dependency manager
+        shell: bash
+        run: git submodule update --init vcpkg
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: windows-x64-runtime-v1-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**', 'CMakePresets.json') }}-${{ github.run_id }}
+          restore-keys: |
+            windows-x64-runtime-v1-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**', 'CMakePresets.json') }}-
+      - name: Configure binary cache
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE/.vcpkg-cache" | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,$env:GITHUB_WORKSPACE/.vcpkg-cache,readwrite" >> $env:GITHUB_ENV
+      - uses: lukka/run-vcpkg@v11
+        with:
+          doNotCache: true
+      - name: Install Qt for Windows
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          archives: qtsvg qtimageformats qtbase
+          cache: false
+      - name: Configure modern OpenMS Release preset
+        shell: pwsh
+        run: |
+          $options = @(
+            '-DWITH_GUI=OFF', '-DENABLE_DOCS=OFF', '-DENABLE_TUTORIALS=OFF',
+            '-DWITH_OPENTIMS=OFF', '-DWITH_THERMO_RAW=ON',
+            '-DVCPKG_MANIFEST_FEATURES=isospec;eol-bspline;simde;nlohmann-json;sqlitecpp;openms-thermo-bridge',
+            '-DENABLE_CLASS_TESTING=OFF', '-DENABLE_PIPELINE_TESTING=OFF',
+            '-DOPENMS_TEST_INSTALLED_CONSUMER=OFF', '-DENABLE_TOPP_TESTING=ON',
+            '-DENABLE_IPO=OFF', '-DENABLE_UPDATE_CHECK=OFF', '-DPYOPENMS=OFF'
+          )
+          cmake --preset windows-x64-ci -B build/runtime @options
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build simulator native library and scientific tools once
+        shell: pwsh
+        run: |
+          cmake --build build/runtime --parallel 2 --target OpenMS FLASHDeconv FLASHQuantConsensus FileConverter FileFilter PeakPickerHiRes IonMobilityBinning FuzzyDiff
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate FLASHQuantConsensus regression suite
+        shell: pwsh
+        run: |
+          $env:OPENMS_DATA_PATH = (Resolve-Path share/OpenMS).Path
+          $env:PATH = "$(Resolve-Path build/runtime/bin);$env:PATH"
+          ctest --test-dir build/runtime --output-on-failure --no-tests=error -R 'TOPP_FLASHQuantConsensus'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage native runtime and shared data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'runtime-artifact'
+          $bin = Join-Path $stage 'bin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          # Use the upstream share install rules, including managed Thermo bridge
+          # assemblies and third-party license notices.
+          cmake --install build/runtime --prefix "$stage" --component share
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $buildBin = (Resolve-Path build/runtime/bin).Path
+          foreach ($tool in @('FLASHDeconv','FLASHQuantConsensus','FileConverter','FileFilter','PeakPickerHiRes','IonMobilityBinning','FuzzyDiff')) {
+            Copy-Item (Join-Path $buildBin "$tool.exe") $bin
+          }
+          Get-ChildItem $buildBin -Filter '*.dll' -File | Copy-Item -Destination $bin
+          # Some vcpkg ports (notably the Thermo bridge) may provide runtime DLLs.
+          $vcpkgBin = 'build/runtime/vcpkg_installed/x64-windows-static-md-release/bin'
+          if (Test-Path $vcpkgBin) {
+            Get-ChildItem $vcpkgBin -Filter '*.dll' -File | ForEach-Object {
+              if (-not (Test-Path (Join-Path $bin $_.Name))) { Copy-Item $_.FullName $bin }
+            }
+          }
+          if ($env:QT_ROOT_DIR) {
+            Get-ChildItem (Join-Path $env:QT_ROOT_DIR 'bin') -Filter 'Qt6*.dll' -File | Where-Object { $_.Name -notmatch 'd\.dll$' } | ForEach-Object {
+              if (-not (Test-Path (Join-Path $bin $_.Name))) { Copy-Item $_.FullName $bin }
+            }
+          }
+          foreach ($dll in @('OpenMS.dll','OpenMS_CLI.dll','OpenSwathAlgo.dll')) {
+            if (-not (Test-Path (Join-Path $bin $dll))) { throw "Missing $dll" }
+          }
+          # Native .NET bridge may require nethost.dll; take it from the SDK host pack if not staged.
+          if (-not (Test-Path (Join-Path $bin 'nethost.dll'))) {
+            $nativeHost = Get-ChildItem "$env:DOTNET_ROOT/packs/Microsoft.NETCore.App.Host.win-x64" -Filter nethost.dll -Recurse -File |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($nativeHost) { Copy-Item $nativeHost.FullName $bin }
+          }
+          if (-not (Test-Path "$stage/share/OpenMS/openms_thermo_bridge/managed/ThermoWrapperManaged.dll")) {
+            throw 'Missing managed Thermo bridge payload'
+          }
+          git rev-parse HEAD | Set-Content "$stage/openms-commit.txt"
+          git rev-parse HEAD^ | Set-Content "$stage/source-parent-commit.txt"
+          git submodule status vcpkg | Set-Content "$stage/vcpkg-commit.txt"
+          Copy-Item build/runtime/CMakeCache.txt "$stage/CMakeCache.txt"
+          Copy-Item LICENSE "$stage/" -ErrorAction SilentlyContinue
+      - name: Smoke-test staged tools with isolated PATH
+        shell: pwsh
+        run: |
+          $stage = (Resolve-Path runtime-artifact).Path
+          $env:OPENMS_DATA_PATH = "$stage/share/OpenMS"
+          # Do not let Qt or vcpkg build directories mask missing dependencies.
+          $env:PATH = "$stage/bin;$env:SystemRoot/System32;$env:SystemRoot"
+          foreach ($tool in @('FLASHDeconv','FLASHQuantConsensus','FileConverter','FileFilter','PeakPickerHiRes','IonMobilityBinning','FuzzyDiff')) {
+            $log = "$stage/$tool-help.txt"
+            & "$stage/bin/$tool.exe" -help 2>&1 | Out-File $log
+            if ($LASTEXITCODE -ne 0) { throw "$tool failed staged runtime smoke test: $LASTEXITCODE" }
+          }
+          if (-not (Select-String -Quiet -Path "$stage/FLASHQuantConsensus-help.txt" -Pattern 'out_membership')) {
+            throw 'FLASHQuantConsensus membership export not present'
+          }
+          Get-ChildItem "$stage/bin","$stage/share" -File -Recurse | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.FullName.Substring($stage.Length + 1).Replace('\','/'))"
+          } | Set-Content "$stage/SHA256SUMS.txt"
+      - name: Upload versioned runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: openms-phase-containers-windows-x64
+          path: runtime-artifact/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload configuration diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-runtime-build-diagnostics
+          path: |
+            build/runtime/CMakeCache.txt
+            build/runtime/CMakeFiles/CMakeConfigureLog.yaml
+            build/runtime/Testing/Temporary/
+            build/runtime/vcpkg-manifest-install.log
+            runtime-artifact/*-help.txt
+          if-no-files-found: ignore
