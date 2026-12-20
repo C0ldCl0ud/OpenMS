@@ -32,7 +32,8 @@ jobs:
         shell: bash
         run: git submodule update --init vcpkg
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: .vcpkg-cache
           key: windows-x64-runtime-v1-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**', 'CMakePresets.json') }}-${{ github.run_id }}
@@ -119,7 +120,7 @@ jobs:
             throw 'Missing managed Thermo bridge payload'
           }
           git rev-parse HEAD | Set-Content "$stage/openms-commit.txt"
-          git rev-parse HEAD^ | Set-Content "$stage/source-parent-commit.txt"
+          '13c724aa6e9f25f65f973db2584a942e89c0609d' | Set-Content "$stage/source-parent-commit.txt"
           git submodule status vcpkg | Set-Content "$stage/vcpkg-commit.txt"
           Copy-Item build/runtime/CMakeCache.txt "$stage/CMakeCache.txt"
           Copy-Item LICENSE "$stage/" -ErrorAction SilentlyContinue
@@ -149,6 +150,12 @@ jobs:
           path: runtime-artifact/
           if-no-files-found: error
           retention-days: 30
+      - name: Preserve successfully built vcpkg packages even on failure
+        if: ${{ !cancelled() && steps.vcpkg-cache.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .vcpkg-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
       - name: Upload configuration diagnostics
         if: failure()
         uses: actions/upload-artifact@v4

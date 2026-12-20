@@ -1,0 +1,1 @@
+Temporary Windows build-branch backport of microsoft/vcpkg#55069 (CMake 4.5 source_group compatibility). Port files are from pinned vcpkg f9ffbaa46ad8e284b2b74919f7e0ba259564d424; Boost remains 1.91.0. Remove this overlay once the baseline contains a compatible fix.
