@@ -26,17 +26,25 @@ endif()
 
 # Inject a decoy and an MS2 row before the genuine run-1 rows. All genuine
 # source row indices must shift by two, without changing consensus results.
-file(STRINGS "${f1}" lines)
-list(POP_FRONT lines header)
-list(GET lines 0 first)
+# Work on the raw text: semicolons in intensity arrays must never become
+# CMake list delimiters.
+file(READ "${f1}" input)
+string(REPLACE "\r\n" "\n" input "${input}")
+string(REGEX REPLACE "\n$" "" input "${input}")
+string(FIND "${input}" "\n" header_end)
+string(SUBSTRING "${input}" 0 ${header_end} header)
+math(EXPR data_start "${header_end} + 1")
+string(SUBSTRING "${input}" ${data_start} -1 data)
+string(FIND "${data}" "\n" first_end)
+string(SUBSTRING "${data}" 0 ${first_end} first)
 string(REGEX REPLACE "^([^\t]+\t[^\t]+\t)1\t" "\\1 2\t" ms2 "${first}")
 string(REPLACE "\t 2\t" "\t2\t" ms2 "${ms2}")
+if(ms2 STREQUAL first)
+  message(FATAL_ERROR "Failed to construct MS2 fixture row")
+endif()
+string(REPLACE "\n" "\t0\n" genuine "${data}")
 set(filtered "${WORK}/filtered.tsv")
-file(WRITE "${filtered}" "${header}\tIsDecoy\n${first}\t1\n${ms2}\t0\n")
-foreach(line IN LISTS lines)
-  # file(STRINGS) escapes semicolons in the source intensity lists.
-  file(APPEND "${filtered}" "${line}\t0\n")
-endforeach()
+file(WRITE "${filtered}" "${header}\tIsDecoy\n${first}\t1\n${ms2}\t0\n${genuine}\t0\n")
 set(filtered_out "${WORK}/filtered_out.tsv")
 set(filtered_members "${WORK}/filtered_members.tsv")
 run_consensus("${filtered_out}" "${filtered}" "${f2}" -out_membership "${filtered_members}")
