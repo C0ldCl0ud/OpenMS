@@ -7,6 +7,10 @@ on:
       - build/phase-containers-windows
   workflow_dispatch:
 
+concurrency:
+  group: windows-targeted-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -70,7 +74,7 @@ jobs:
       - name: Build simulator native library and scientific tools once
         shell: pwsh
         run: |
-          cmake --build build/runtime --parallel 2 --target OpenMS FLASHDeconv FLASHQuantConsensus FileConverter FileFilter PeakPickerHiRes IonMobilityBinning FuzzyDiff
+          cmake --build build/runtime --parallel 2 --target OpenMS FLASHDeconv FLASHQuantConsensus FileConverter FileFilter PeakPickerHiRes IonMobilityBinning FuzzyDiff FLASHTnT FLASHAnnotator DecoyDatabase
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Validate FLASHQuantConsensus regression suite
         shell: pwsh
@@ -91,7 +95,7 @@ jobs:
           cmake --install build/runtime --prefix "$stage" --component share
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $buildBin = (Resolve-Path build/runtime/bin).Path
-          foreach ($tool in @('FLASHDeconv','FLASHQuantConsensus','FileConverter','FileFilter','PeakPickerHiRes','IonMobilityBinning','FuzzyDiff')) {
+          foreach ($tool in @('FLASHDeconv','FLASHQuantConsensus','FileConverter','FileFilter','PeakPickerHiRes','IonMobilityBinning','FuzzyDiff','FLASHTnT','FLASHAnnotator','DecoyDatabase')) {
             Copy-Item (Join-Path $buildBin "$tool.exe") $bin
           }
           Get-ChildItem $buildBin -Filter '*.dll' -File | Copy-Item -Destination $bin
@@ -131,7 +135,7 @@ jobs:
           $env:OPENMS_DATA_PATH = "$stage/share/OpenMS"
           # Do not let Qt or vcpkg build directories mask missing dependencies.
           $env:PATH = "$stage/bin;$env:SystemRoot/System32;$env:SystemRoot"
-          foreach ($tool in @('FLASHDeconv','FLASHQuantConsensus','FileConverter','FileFilter','PeakPickerHiRes','IonMobilityBinning','FuzzyDiff')) {
+          foreach ($tool in @('FLASHDeconv','FLASHQuantConsensus','FileConverter','FileFilter','PeakPickerHiRes','IonMobilityBinning','FuzzyDiff','FLASHTnT','FLASHAnnotator','DecoyDatabase')) {
             $log = "$stage/$tool-help.txt"
             & "$stage/bin/$tool.exe" -help 2>&1 | Out-File $log
             if ($LASTEXITCODE -ne 0) { throw "$tool failed staged runtime smoke test: $LASTEXITCODE" }
