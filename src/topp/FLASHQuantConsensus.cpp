@@ -109,6 +109,7 @@ protected:
   {
     double mass, apex, start, end, aligned; // minutes
     int min_charge, max_charge;
+    Size source_row; // zero-based data row in the original feature TSV
   };
 
   struct Consensus
@@ -134,6 +135,8 @@ protected:
                         "runs, its score (FLASHDeconv's Qscore2D of the mass, see above) and q-value (for mbr_id, the FDR of the identified transfers "
                         "up to the mass-error cutoff).", true);
     setValidFormats_("out", ListUtils::create<std::string>("tsv"));
+    registerOutputFile_("out_membership", "<file>", "", "Optional TSV of directly detected consensus members: consensus index, zero-based input run index, run name, zero-based original feature TSV data-row index (excluding header), member mass, original and aligned apex RT (minutes). No rows for match-between-runs transfers.", false);
+    setValidFormats_("out_membership", ListUtils::create<std::string>("tsv"));
     registerDoubleOption_("min_run_fraction", "<fraction>", 0.25, "Consensus features detected in at least this fraction of the runs are quantified in every run "
                           "(where not detected, by match between runs at -mbr_fdr). Lower values quantify more features, but their many weak transfers "
                           "raise the score threshold of all transfers (PXD042169: 0.25 doubled the quantified features over 0.5 at the same accuracy; "
@@ -278,15 +281,17 @@ protected:
     }
     const auto decoy_col = col.find("IsDecoy"); // decoy features (FLASHDeconv with FDR reporting) are not features
     std::vector<Feature> features;
+    Size source_row = 0;
     while (std::getline(in, line))
     {
+      const Size row = source_row++;
       std::vector<std::string> v;
       StringUtils::split(line, '\t', v);
       if (source.empty() && col.find("FileName") != col.end() && v.size() > col["FileName"]) source = v[col["FileName"]];
       if (v.size() < header.size() || v[col["MSLevel"]] != "1" || (decoy_col != col.end() && v[decoy_col->second] != "0")) continue;
       features.push_back({StringUtils::toDouble(v[col["MonoisotopicMass"]]), StringUtils::toDouble(v[col["ApexRetentionTime"]]), StringUtils::toDouble(v[col["StartRetentionTime"]]),
                           StringUtils::toDouble(v[col["EndRetentionTime"]]), StringUtils::toDouble(v[col["ApexRetentionTime"]]), StringUtils::toInt32(v[col["MinCharge"]]),
-                          StringUtils::toInt32(v[col["MaxCharge"]])});
+                          StringUtils::toInt32(v[col["MaxCharge"]]), row});
     }
     return features;
   }
@@ -1148,6 +1153,24 @@ protected:
       }
       OPENMS_LOG_INFO << "Identifications (-out_id): " << order.size() << " PrSMs assigned to " << identified_features << " of " << kept.size()
                       << " consensus features" << endl;
+    }
+    const std::string membership_out = getStringOption_("out_membership");
+    if (!membership_out.empty())
+    {
+      std::ofstream members(membership_out);
+      if (!members) throw Exception::UnableToCreateFile(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, membership_out);
+      members << "ConsensusIndex\tRunIndex\tRun\tFeatureRowIndex\tMonoisotopicMass\tOriginalApexRetentionTime\tAlignedApexRetentionTime\n";
+      for (Size k = 0; k < kept.size(); ++k)
+      {
+        for (const auto& [r, i] : kept[k].runs)
+        {
+          const auto& f = runs[r][i];
+          members << k << "\t" << r << "\t" << names[r] << "\t" << f.source_row << "\t"
+                  << std::to_string(f.mass) << "\t" << std::to_string(f.apex) << "\t" << std::to_string(f.aligned) << "\n";
+        }
+      }
+      members.close();
+      if (!members) throw Exception::UnableToCreateFile(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, membership_out);
     }
     for (const auto& n : names) os << "\tAbundance_" << n << "\tStatus_" << n << "\tMatchScore_" << n << "\tMatchQvalue_" << n;
     os << "\n";
