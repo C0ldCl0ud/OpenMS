@@ -1154,6 +1154,12 @@ set_tests_properties("TOPP_FLASHQuantConsensus_9_out" PROPERTIES DEPENDS "TOPP_F
 add_test("TOPP_FLASHQuantConsensus_9_id" ${DIFF} -in1 FLASHQuantConsensus_9_id.tmp.tsv -in2 ${DATA_DIR_TOPP}/FLASHQuantConsensus_9_id_output.tsv)
 set_tests_properties("TOPP_FLASHQuantConsensus_9_id" PROPERTIES DEPENDS "TOPP_FLASHQuantConsensus_9")
 
+# Optional membership export: direct detections, source row provenance and unchanged main output.
+add_test("TOPP_FLASHQuantConsensus_membership" ${CMAKE_COMMAND}
+  "-DTOOL=${TOPP_BIN_PATH}/FLASHQuantConsensus" "-DDATA=${DATA_DIR_TOPP}"
+  "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/FLASHQuantConsensus_membership"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/FLASHQuantConsensus_membership.cmake")
+
 #------------------------------------------------------------------------------
 # FLASHTnT and FLASHAnnotator tests: expected outputs, numbers to 1e-7 (relative) or 1e-6 (absolute), four threads (expected files
 # written with one). FLASHTnT_input.fasta: 301 E. coli proteins (the 5 identified in the lysate window, 295 others identified in the
