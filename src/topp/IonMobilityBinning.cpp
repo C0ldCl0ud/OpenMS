@@ -92,7 +92,7 @@ protected:
     std::vector<PeakMap> mzML_bins;
     mzML_bins.reserve(n_bins);
 
-    Math::BinContainer im_ranges;
+    Math::BinContainer im_ranges(n_bins);
     for (Size i = 0; i < n_bins; ++i)
     {
       const double faims_cv = bins_by_cv[i].first;

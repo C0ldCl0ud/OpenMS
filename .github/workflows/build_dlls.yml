@@ -151,6 +151,33 @@ jobs:
           if (-not (Select-String -Quiet -Path "$stage/FLASHQuantConsensus-smoke.ini" -Pattern 'name="out_membership"')) {
             throw 'FLASHQuantConsensus membership export not present'
           }
+          # Exercise the actual FAIMS splitting path, not only parameter generation.
+          $fixture = Join-Path $env:GITHUB_WORKSPACE 'src/tests/topp/FAIMS_CV-60C_V-45_Interleaved.mzML'
+          $testDir = Join-Path $env:RUNNER_TEMP 'targeted-faims-smoke'
+          New-Item -ItemType Directory -Force $testDir | Out-Null
+          $prefix = Join-Path $testDir 'faims'
+          & "$stage/bin/IonMobilityBinning.exe" -in "$fixture" -out "$prefix" 2>&1 | Out-File "$stage/IonMobilityBinning-faims-smoke.txt"
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content "$stage/IonMobilityBinning-faims-smoke.txt"
+            throw 'FAIMS splitting failed'
+          }
+          $outputs = @(Get-ChildItem $testDir -Filter 'faims_part*.mzML' -File)
+          if ($outputs.Count -ne 2) { throw 'Expected exactly two FAIMS outputs' }
+          foreach ($i in 1,2) {
+            $cv = @(-60,-45)[$i-1]
+            $file = Join-Path $testDir ("faims_part{0}of2_{1}-{1}.mzML" -f $i,$cv)
+            if (-not (Test-Path $file -PathType Leaf)) { throw "Missing FAIMS output $file" }
+            [xml]$doc = Get-Content $file -Raw
+            $spectra = @($doc.SelectNodes("//*[local-name()='spectrum']"))
+            if ($spectra.Count -ne 6) { throw "Expected six spectra for CV $cv" }
+            foreach ($spectrum in $spectra) {
+              $values = @($spectrum.SelectNodes(".//*[local-name()='cvParam' and @accession='MS:1001581']"))
+              if ($values.Count -ne 1 -or [double]$values[0].value -ne $cv) {
+                throw "Incorrect FAIMS metadata in CV $cv output"
+              }
+            }
+          }
+          Write-Host 'FAIMS splitting passed: two CVs, six spectra each'
           Get-ChildItem "$stage/bin","$stage/share" -File -Recurse | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.FullName.Substring($stage.Length + 1).Replace('\','/'))"
